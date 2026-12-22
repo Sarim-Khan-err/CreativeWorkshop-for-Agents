@@ -33,7 +33,7 @@ def extract_text(inp, s, out_dir):
             page = pdf[idx]
             tp = page.get_textpage()
             try:
-                chunks.append(tp.get_text_bounded().strip())
+                chunks.append(tp.get_text_bounded().replace("\r\n", "\n").strip())  # PDFium ends lines with CRLF
             finally:
                 tp.close()
                 page.close()
@@ -41,7 +41,7 @@ def extract_text(inp, s, out_dir):
         pdf.close()
     text = "\n\n".join(chunks) + "\n"
     out = os.path.join(out_dir, "extracted.txt")
-    with open(out, "w", encoding="utf-8") as f:
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return {"text": {"path": out, "format": "txt", "props": {"pages": len(indices), "characters": len(text)}}}
 

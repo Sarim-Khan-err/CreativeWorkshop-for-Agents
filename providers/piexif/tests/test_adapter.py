@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import wave
 
+from mutagen.flac import FLAC, Picture
 from mutagen.wave import RiffFile
 from PIL import ExifTags, Image, ImageCms, PngImagePlugin
 
@@ -120,6 +121,25 @@ class TestPiexifAdapter(unittest.TestCase):
         self.assertEqual(adapter._read_metadata(stripped)["tags"], {})
         with open(stripped, "rb") as f:
             self.assertEqual(f.read(), original)
+
+    def test_strip_removes_flac_artwork(self):
+        path = os.path.join(self.tmp.name, "song.flac")
+        # a FLAC header alone: 44.1 kHz, stereo, 16-bit, no samples
+        info = (4096).to_bytes(2, "big") * 2 + bytes(6) + (44100 << 44 | 1 << 41 | 15 << 36).to_bytes(8, "big") + bytes(16)
+        with open(path, "wb") as f:
+            f.write(b"fLaC\x80" + len(info).to_bytes(3, "big") + info)
+        song = FLAC(path)
+        song["artist"] = ["Jane Roe"]
+        cover = Picture()
+        cover.type, cover.mime, cover.desc, cover.data = 3, "image/jpeg", "Jane at home", b"\xff\xd8\xff\xd9"
+        song.add_picture(cover)
+        song.save()
+        stripped, _, _ = adapter._strip_metadata(path, self.tmp.name, True, True)
+        clean = FLAC(stripped)
+        self.assertFalse(clean.tags)
+        self.assertEqual(clean.pictures, [])
+        with open(stripped, "rb") as f:
+            self.assertNotIn(b"Jane", f.read())
 
     def test_write_read_strip(self):
         out_dir = os.path.join(self.tmp.name, "out")

@@ -71,6 +71,15 @@ def _run(args, cwd=None):
     return proc.stderr
 
 
+def _measure(path):
+    """Seconds of media in a file whose header has no duration: read every packet, decode none."""
+    proc = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-i", path, "-map", "0:v?", "-map", "0:a?",
+                           "-c", "copy", "-f", "null", "-"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+    return int(times[-1][0]) * 3600 + int(times[-1][1]) * 60 + float(times[-1][2]) if times else 0.0
+
+
 def _probe(path):
     """Extract duration, resolution, sample rate, and stream presence via `ffmpeg -i`."""
     proc = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True,
@@ -81,6 +90,8 @@ def _probe(path):
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
     if m:
         info["duration"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    elif "Duration: N/A" in text:  # browser and live recordings never go back to write it
+        info["duration"] = _measure(path)
     vm = re.search(r"Stream #\d+:\d+[^:]*: Video:.*?,\s*(\d{2,5})x(\d{2,5})", text)
     if vm:
         info["has_video"] = True

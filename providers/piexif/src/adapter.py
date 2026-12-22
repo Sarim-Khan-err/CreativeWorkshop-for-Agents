@@ -147,6 +147,9 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
         if audio is None:
             raise ValueError("unrecognized audio file")
         audio.delete()
+        if getattr(audio, "pictures", None):  # FLAC keeps artwork outside its tags
+            audio.clear_pictures()
+            audio.save()
         if ext == "wav":
             with open(out, "r+b") as f:
                 for chunk in reversed(RiffFile(f).root.subchunks()):

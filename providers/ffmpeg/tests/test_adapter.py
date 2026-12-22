@@ -566,6 +566,30 @@ class FFmpegAdapterTests(unittest.TestCase):
                 res = self.invoke(cap, port, path, settings)
                 self.assertRegex(res["error"]["message"], r"ValueError: .*2\.0")
 
+    def test_recordings_without_a_stored_duration(self):
+        clip = os.path.join(self.tmp, "recording.webm")
+        voice = os.path.join(self.tmp, "voice.webm")
+        sound = ["-f", "lavfi", "-i", "sine=duration=3", "-c:a", "libopus"]
+        picture = ["-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=10", "-c:v", "libvpx"]
+        for path, args in ((clip, picture[:4] + sound + picture[4:]), (voice, sound)):
+            # -live writes the file the way a browser recorder does, with no duration
+            subprocess.run([FFMPEG, "-v", "error", *args, "-f", "webm", "-live", "1", path],
+                           check=True, capture_output=True)
+
+        def loudness(path):
+            log = subprocess.run([FFMPEG, "-hide_banner", "-ss", "1", "-t", "1", "-i", path, "-vn",
+                                  "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
+            return float(log.split("mean_volume:")[1].split()[0])
+
+        audio = self.invoke("audio.edit.fade@1", "audio", voice)["result"]["outputs"]["audio"]
+        self.assertGreater(loudness(audio["path"]), -40)
+        video = self.invoke("video.effects.fade@1", "video", clip)["result"]["outputs"]["video"]
+        self.assertGreater(loudness(video["path"]), -40)
+        frame = subprocess.run([FFMPEG, "-v", "error", "-ss", "1.5", "-i", video["path"], "-frames:v", "1",
+                                "-f", "rawvideo", "-pix_fmt", "gray", "-"], check=True, capture_output=True).stdout
+        self.assertGreater(sum(frame) / len(frame), 60)
+        self.assertIn("result", self.invoke("video.generate.audiogram@1", "audio", voice))
+
     def test_subtitle_convert_and_unsupported_error(self):
         vtt = self.invoke("video.subtitle.convert@1", "subtitle", self.srt, {"format": "vtt"})
         with open(vtt["result"]["outputs"]["subtitle"]["path"], encoding="utf-8") as f:

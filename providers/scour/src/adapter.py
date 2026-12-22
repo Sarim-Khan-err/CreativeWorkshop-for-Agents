@@ -39,12 +39,29 @@ def _recolor_value(val, src_norm, dst_hex):
     return val, False
 
 
+# A colour set by a rule in a <style> block, as Illustrator and Figma write them: .cls-1{fill:#f00}
+_CSS_COLOR = re.compile(r"(?<![\w-])((?:fill|stroke|stop-color)\s*:\s*)([^;{}!]*[^;{}!\s])", re.IGNORECASE)
+
+
+def _is_style(elem):
+    return isinstance(elem.tag, str) and elem.tag.split("}")[-1] == "style"
+
+
 def _recolor_svg(svg_text, from_color, to_color):
     root = ET.fromstring(svg_text)
     src_norm = _norm_hex(from_color) if from_color else ""
     dst_hex = _norm_hex(to_color) or "#111111"
     changed = 0
+
+    def recolor_rule(match):
+        nonlocal changed
+        value, did = _recolor_value(match.group(2), src_norm, dst_hex)
+        changed += did
+        return match.group(1) + value
+
     for elem in root.iter():
+        if _is_style(elem):
+            elem.text = _CSS_COLOR.sub(recolor_rule, elem.text or "")
         for attr in ("fill", "stroke", "stop-color"):
             if attr in elem.attrib:
                 new_val, did = _recolor_value(elem.attrib[attr], src_norm, dst_hex)
@@ -332,6 +349,8 @@ def _properties(svg_text):
             key, _, value = item.partition(":")
             if key.strip().lower() in ("fill", "stroke", "stop-color"):
                 values.append(value)
+        if _is_style(elem):
+            values += [match[1] for match in _CSS_COLOR.findall(elem.text or "")]
         for value in values:
             color = _norm_hex(value)
             if color and color not in ("none", "transparent", "currentcolor", "inherit") and not color.startswith("url("):

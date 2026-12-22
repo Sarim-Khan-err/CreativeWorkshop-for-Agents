@@ -64,6 +64,26 @@ class Pypdfium2Tests(unittest.TestCase):
         with Image.open(img["path"]) as rendered:
             self.assertEqual(rendered.getpixel((50, 50)), (0, 0, 0))
 
+    def test_extracted_lines_end_with_a_single_newline(self):
+        source = os.path.join(self.tmp, "lines.pdf")
+        text = b"BT /F1 12 Tf 72 700 Td (Line one) Tj 0 -20 Td (Line two) Tj ET"
+        objects = [
+            b"<</Type/Catalog/Pages 2 0 R>>",
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+            b"<</Length %d>>stream\n%s\nendstream" % (len(text), text),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        ]
+        with open(source, "wb") as f:
+            f.write(b"%PDF-1.7\n" + b"".join(b"%d 0 obj\n%s\nendobj\n" % (n, body) for n, body in enumerate(objects, 1))
+                    + b"trailer\n<</Root 1 0 R/Size 6>>\n%%EOF")
+        out = self.call({"method": "invoke", "params": {
+            "capability": "document.extract.text@1", "settings": {},
+            "inputs": {"document": {"path": source, "format": "pdf"}}, "output_dir": self.tmp,
+        }})[0]["result"]["outputs"]["text"]
+        with open(out["path"], "rb") as f:
+            self.assertEqual(f.read(), b"Line one\nLine two\n")
+
     def test_extract_text_and_render_pages(self):
         txt = self.call({"method": "invoke", "params": {
             "capability": "document.extract.text@1", "settings": {"pages": ""},

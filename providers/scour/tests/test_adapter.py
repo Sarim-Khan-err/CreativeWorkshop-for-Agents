@@ -81,6 +81,28 @@ class TestScourAdapter(unittest.TestCase):
             adapter.invoke({"capability": "vector.svg.crop-to-content@1", "settings": {}, "output_dir": self.tmp.name,
                             "inputs": {"vector": {"path": self.svg, "format": "svg"}}})
 
+    def test_colors_in_a_style_block(self):
+        with open(self.svg, "w", encoding="utf-8") as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:#f00}'
+                    '.b{fill:none; stroke: #FF0000 !important;stroke-width:2}.c{fill:#00f}</style>'
+                    '<path class="a" d="M0 0h9v9z"/><path class="b" d="M0 0h9v9z"/><path class="c" d="M0 0h9v9z"/></svg>')
+        for source, replaced, expected in (
+            ("#ff0000", 2, ".a{fill:#00aa88}.b{fill:none; stroke: #00aa88 !important;stroke-width:2}.c{fill:#00f}"),
+            ("", 3, ".a{fill:#00aa88}.b{fill:none; stroke: #00aa88 !important;stroke-width:2}.c{fill:#00aa88}"),
+        ):
+            with self.subTest(source=source):
+                out = adapter.invoke({
+                    "capability": "vector.svg.recolor@1",
+                    "inputs": {"vector": {"path": self.svg, "format": "svg"}},
+                    "settings": {"from_color": source, "to_color": "#00aa88"},
+                    "output_dir": self.tmp.name,
+                })["outputs"]["vector"]
+                self.assertEqual(out["props"]["replaced"], replaced)
+                with open(out["path"], encoding="utf-8") as f:
+                    self.assertIn(f"<style>{expected}</style>", f.read())
+        with open(self.svg, encoding="utf-8") as f:
+            self.assertEqual(adapter._properties(f.read())["colors"], 2)
+
     def test_optimize_recolor_crop(self):
         out_dir = os.path.join(self.tmp.name, "out")
         os.makedirs(out_dir)

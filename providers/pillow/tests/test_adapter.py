@@ -65,6 +65,31 @@ class Adapter(unittest.TestCase):
             for got, want in zip(tile.getpixel(pixel), expected):
                 self.assertLessEqual(abs(got - want), 6, (pixel, tile.getpixel(pixel)))
 
+    def test_colour_profile_survives_edits_and_conversions(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        for mode in ("RGB", "RGBA"):
+            path = os.path.join(self.dir, f"wide-{mode}.png")
+            Image.new(mode, (40, 40), "red").save(path, icc_profile=profile)
+            for capability, settings in (
+                ("image.geometry.pad", {}),
+                ("image.composite.border", {}),
+                ("image.composite.grid", {}),
+                ("image.adjust.brightness-contrast", {"brightness": 1.1}),
+                ("image.format.convert", {"format": "jpeg", "quality": 90}),
+                ("image.format.convert", {"format": "webp", "quality": 90}),
+            ):
+                with self.subTest(mode=mode, capability=capability, settings=settings):
+                    out = self.invoke(f"{capability}@1", settings, path)["result"]["outputs"]["image"]
+                    self.assertEqual(_open_copy(out["path"]).info.get("icc_profile"), profile)
+
+    def test_grid_of_images_with_different_profiles_has_none(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        path = os.path.join(self.dir, "wide.png")
+        Image.new("RGB", (40, 40), "red").save(path, icc_profile=profile)
+        other = self.png("plain.png", Image.new("RGB", (40, 40), "blue"))
+        out = self.invoke("image.composite.grid@1", {"extra_images": other}, path)["result"]["outputs"]["image"]
+        self.assertNotIn("icc_profile", _open_copy(out["path"]).info)
+
     def test_png_slice_tiles_keep_transparency(self):
         path = self.png("clear.png", Image.new("RGBA", (8, 8), (255, 0, 0, 0)))
         result = self.invoke("image.geometry.slice", {"columns": 1, "rows": 1, "format": "png"}, path)["result"]["outputs"]["archive"]
@@ -371,11 +396,39 @@ class Adapter(unittest.TestCase):
         })
         self.assertIn("result", wm)
 
+    def test_pad_rejects_invalid_aspect_ratios_cleanly(self):
+        for aspect in ("1:0", "nan", "inf", "inf:1"):
+            with self.subTest(aspect=aspect):
+                response = self.invoke("image.geometry.pad@1", {"aspect": aspect})
+                self.assertEqual(response["error"]["data"]["code"], "provider.failed")
+                self.assertIn("invalid aspect ratio", response["error"]["message"])
+                self.assertIn("use e.g. 1:1 or 16:9", response["error"]["message"])
+
+    def test_blur_does_not_darken_transparent_edges(self):
+        image = Image.new("RGBA", (60, 60), (0, 0, 0, 0))
+        image.paste((255, 0, 0, 255), (20, 20, 40, 40))
+        out = self.invoke("image.filter.blur@1", {"radius": 4}, self.png("logo.png", image))["result"]["outputs"]["image"]
+        red, green, blue, alpha = _open_copy(out["path"]).getpixel((20, 30))
+        self.assertGreater(red, 250)
+        self.assertEqual((green, blue), (0, 0))
+        self.assertTrue(100 < alpha < 160, alpha)
+
     def test_palette_ignores_transparent_pixels(self):
         image = Image.new("RGBA", (40, 20), (0, 0, 0, 0))
         image.paste((220, 30, 30, 255), (0, 0, 10, 10))
         out = self.invoke("image.analyze.palette@1", path=self.png("logo.png", image))
         self.assertEqual(out["result"]["outputs"]["palette"]["props"]["colors"], ["#dc1e1e"])
+
+    def test_mask_keeps_existing_transparency(self):
+        image = Image.new("RGBA", (20, 20), (255, 0, 0, 0))
+        image.paste((0, 255, 0, 255), (10, 0, 20, 20))
+        path = self.png("cutout.png", image)
+        for level, invert in ((255, False), (0, True)):
+            with self.subTest(invert=invert):
+                mask = self.png("mask.png", Image.new("L", (20, 20), level))
+                out = self.invoke("image.composite.mask@1", {"mask_path": mask, "invert": invert}, path)
+                alpha = _open_copy(out["result"]["outputs"]["image"]["path"]).getchannel("A")
+                self.assertEqual((alpha.getpixel((2, 10)), alpha.getpixel((15, 10))), (0, 255))
 
     def test_histogram_palette_and_typeset_text(self):
         hist_out = self.invoke("image.analyze.histogram@1")["result"]["outputs"]["histogram"]
@@ -402,6 +455,46 @@ class Adapter(unittest.TestCase):
         im = _open_copy(res["result"]["outputs"]["image"]["path"])
         self.assertGreater(im.width, 32)
         self.assertGreater(im.height, 32)
+
+    def test_gif_from_transparent_frames_stays_transparent(self):
+        frames = os.path.join(self.dir, "frames.zip")
+        with zipfile.ZipFile(frames, "w") as zf:
+            for n in range(3):
+                image = Image.new("RGBA", (60, 60), (0, 0, 0, 0))
+                image.paste((255, 0, 0, 255), (n * 20, 20, n * 20 + 15, 40))
+                buf = io.BytesIO()
+                image.save(buf, "PNG")
+                zf.writestr(f"frame_{n}.png", buf.getvalue())
+        out = self.call({"method": "invoke", "params": {
+            "capability": "image.animated.assemble@1", "settings": {"format": "gif", "fps": 10},
+            "inputs": {"frames": {"path": frames, "format": "zip"}}, "output_dir": self.dir}})[0]
+        with Image.open(out["result"]["outputs"]["image"]["path"]) as gif:
+            self.assertEqual(gif.n_frames, 3)
+            for n in range(3):
+                gif.seek(n)
+                alpha = gif.convert("RGBA").getchannel("A")
+                shown = [alpha.getpixel((x * 20 + 5, 30)) for x in range(3)]
+                self.assertEqual(shown, [255 if x == n else 0 for x in range(3)], n)
+
+    def test_gif_clears_opaque_frames_before_transparent_ones(self):
+        frames = os.path.join(self.dir, "mixed.zip")
+        with zipfile.ZipFile(frames, "w") as archive:
+            for n, alpha in enumerate((255, 0, 255, 0)):
+                image = Image.new("RGBA", (8, 8), (20, 50, 200, alpha))
+                image.putpixel((n, 0), (0, 0, 0, 255))
+                buf = io.BytesIO()
+                image.save(buf, "PNG")
+                archive.writestr(f"{n}.png", buf.getvalue())
+        out = self.call({"method": "invoke", "params": {
+            "capability": "image.animated.assemble@1", "settings": {"format": "gif"},
+            "inputs": {"frames": {"path": frames, "format": "zip"}}, "output_dir": self.dir,
+        }})[0]
+        with Image.open(out["result"]["outputs"]["image"]["path"]) as gif:
+            for n, alpha in enumerate((255, 0, 255, 0)):
+                gif.seek(n)
+                frame = gif.convert("RGBA")
+                self.assertEqual(frame.getpixel((7, 7))[3], alpha)
+                self.assertEqual(frame.getpixel((n, 0)), (0, 0, 0, 255))
 
     def test_compress_web_budget_preserves_png_transparent_colors(self):
         settings = {"max_size_kb": 150, "strict_lossless": True}
@@ -463,6 +556,32 @@ class Adapter(unittest.TestCase):
         # Real transparency is preserved
         alpha_out = self.invoke("image.compress.web-budget@1", {"max_size_kb": 150, "strict_lossless": False})
         self.assertTrue(alpha_out["result"]["outputs"]["image"]["props"]["has_alpha"])
+
+    def test_automatic_tone_ignores_transparent_pixels(self):
+        opaque = Image.new("RGB", (40, 40), (100, 100, 100))
+        opaque.paste((150, 150, 150), (20, 0, 40, 40))
+        logo = Image.new("RGBA", (80, 80), (0, 0, 0, 0))
+        logo.paste(opaque, (20, 20))
+        opaque, logo = self.png("opaque.png", opaque), self.png("logo.png", logo)
+        for capability, settings in (
+            ("image.adjust.auto-enhance@1", {"mode": "autocontrast"}),
+            ("image.adjust.auto-enhance@1", {"mode": "equalize"}),
+            ("image.adjust.threshold@1", {"auto": True}),
+        ):
+            with self.subTest(capability=capability, settings=settings):
+                want = self.invoke(capability, settings, opaque)["result"]["outputs"]["image"]
+                want = _open_copy(want["path"]).convert("RGB")
+                got = self.invoke(capability, settings, logo)["result"]["outputs"]["image"]
+                got = _open_copy(got["path"]).convert("RGB")
+                for x in (10, 30):
+                    self.assertEqual(got.getpixel((x + 20, 40)), want.getpixel((x, 20)))
+
+    def test_automatic_tone_accepts_a_fully_transparent_image(self):
+        path = self.png("empty.png", Image.new("RGBA", (8, 8), (0, 0, 0, 0)))
+        for capability, settings in (("image.adjust.auto-enhance@1", {"mode": "autocontrast"}),
+                                     ("image.adjust.auto-enhance@1", {"mode": "equalize"}),
+                                     ("image.adjust.threshold@1", {"auto": True})):
+            self.assertIn("result", self.invoke(capability, settings, path))
 
     def test_16_bit_grays_are_scaled_not_clipped_to_white(self):
         path = self.png("deep.png", Image.new("I;16", (8, 8), 20000))  # 78 in 8-bit
