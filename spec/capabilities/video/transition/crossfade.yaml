@@ -1,0 +1,12 @@
+capability: video.transition.crossfade
+version: 1.0.0
+summary: Join video clips with a smooth transition such as a crossfade, dissolve, wipe or slide.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  video: { type: Video, primary: true }
+settings:
+  extra_videos: { type: string, default: "", description: "comma-separated paths to the videos that follow, in order (empty repeats the input clip once)" }
+  transition:   { type: string, enum: [fade, dissolve, fade-through-black, fade-through-white, wipe-left, wipe-right, wipe-up, wipe-down, slide-left, slide-right, slide-up, slide-down], default: fade, description: "how one clip turns into the next; directions say which way the change moves" }
+  duration:     { type: number, minimum: 0.1, maximum: 5.0, default: 1.0, description: "seconds each transition lasts, to the nearest frame; the clips overlap for this long" }
+deterministic: true

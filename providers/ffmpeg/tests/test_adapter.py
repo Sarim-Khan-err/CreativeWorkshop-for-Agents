@@ -129,7 +129,7 @@ class FFmpegAdapterTests(unittest.TestCase):
     def test_describe_reports_bindings(self):
         res = self.call({"method": "describe"})[0]["result"]
         self.assertEqual(res["provider"], "ffmpeg")
-        self.assertEqual(len(res["bindings"]), 61)
+        self.assertEqual(len(res["bindings"]), 62)
         self.assertIn("video.analyze.detect-scenes@1", res["bindings"])
 
     def test_scene_cuts_stay_relative_to_first_frame_across_resolution_changes(self):
@@ -301,6 +301,115 @@ class FFmpegAdapterTests(unittest.TestCase):
         bad = self.invoke("audio.edit.concat@1", "audio", self.audio, {"crossfade": 0.13, "extra_audio": clip})
         self.assertIn("error", bad)
         self.assertIn("crossfade", bad["error"]["message"])
+
+    def color_clip(self, name, color, seconds=2, size="160x120", rate=15, tone=None, tone_seconds=None):
+        path = os.path.join(self.tmp, name)
+        if os.path.isfile(path):
+            return path
+        sound = ["-f", "lavfi", "-i", f"sine=frequency={tone}:sample_rate=16000:duration={tone_seconds or seconds}",
+                 "-c:a", "aac"] if tone else []
+        subprocess.run([FFMPEG, "-v", "error", "-y",
+                        "-f", "lavfi", "-i", f"color={color}:size={size}:rate={rate}:duration={seconds}",
+                        *sound, "-c:v", "libx264", "-pix_fmt", "yuv420p", path], check=True, capture_output=True)
+        return path
+
+    def join(self, first, *others, **settings):
+        res = self.invoke("video.transition.crossfade@1", "video", first,
+                          {"extra_videos": ",".join(others), **settings})
+        self.assertNotIn("error", res)
+        return res["result"]["outputs"]["video"]
+
+    def pixels(self, path, seconds, *points):
+        """The colours at some points of a 160x120 frame."""
+        frame = subprocess.check_output([FFMPEG, "-v", "error", "-ss", str(seconds), "-i", path, "-frames:v", "1",
+                                         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        return [tuple(frame[(y * 160 + x) * 3:][:3]) for x, y in points]
+
+    def pixel(self, path, seconds, x=80, y=60):
+        return self.pixels(path, seconds, (x, y))[0]
+
+    def loudness(self, path, start, end):
+        samples = subprocess.check_output([FFMPEG, "-v", "error", "-i", path, "-vn", "-f", "u8",
+                                           "-ar", "8000", "-ac", "1", "-"])
+        return max(abs(n - 128) for n in samples[int(start * 8000):int(end * 8000)])
+
+    def assertColor(self, pixel, wanted):
+        for got, want in zip(pixel, wanted):
+            self.assertAlmostEqual(got, want, delta=30, msg=f"{pixel} is not {wanted}")
+
+    def test_video_crossfade_blends_the_overlap(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        video = self.join(red, blue, duration=1)
+        self.assertAlmostEqual(video["props"]["duration"], 3, delta=0.05)
+        self.assertFalse(video["props"]["has_audio"])
+        self.assertColor(self.pixel(video["path"], 0.8), (255, 0, 0))
+        self.assertColor(self.pixel(video["path"], 1.5), (128, 0, 128))
+        self.assertColor(self.pixel(video["path"], 2.2), (0, 0, 255))
+
+    def test_video_crossfade_joins_every_clip_in_order(self):
+        clips = [self.color_clip(f"{c}.mp4", c) for c in ("red", "lime", "blue")]
+        video = self.join(*clips, duration=0.4)     # 6 whole frames
+        self.assertAlmostEqual(video["props"]["duration"], 5.2, delta=0.05)
+        for seconds, color in ((1, (255, 0, 0)), (2.5, (0, 255, 0)), (4, (0, 0, 255))):
+            self.assertColor(self.pixel(video["path"], seconds), color)
+
+    def test_video_crossfade_transitions_move_the_way_they_say(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        left, right, top, bottom = (10, 60), (150, 60), (80, 10), (80, 110)
+        for transition, new, old in (("wipe-left", right, left), ("wipe-right", left, right),
+                                     ("wipe-up", bottom, top), ("wipe-down", top, bottom),
+                                     ("slide-left", right, left), ("slide-right", left, right),
+                                     ("slide-up", bottom, top), ("slide-down", top, bottom)):
+            with self.subTest(transition=transition):
+                path = self.join(red, blue, transition=transition)["path"]
+                arrived, leaving = self.pixels(path, 1.5, new, old)
+                self.assertColor(arrived, (0, 0, 255))
+                self.assertColor(leaving, (255, 0, 0))
+
+    def test_video_crossfade_through_a_colour(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        for transition, color in (("fade-through-black", (0, 0, 0)), ("fade-through-white", (255, 255, 255))):
+            with self.subTest(transition=transition):
+                self.assertColor(self.pixel(self.join(red, blue, transition=transition)["path"], 1.2), color)
+
+    def test_video_crossfade_dissolves_pixel_by_pixel(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        path = self.join(red, blue, transition="dissolve")["path"]
+        frame = subprocess.check_output([FFMPEG, "-v", "error", "-ss", "1.5", "-i", path, "-frames:v", "1",
+                                         "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        self.assertGreater(max(frame) - min(frame), 30)
+
+    def test_video_crossfade_fits_clips_of_another_size_and_frame_rate(self):
+        red = self.color_clip("red.mp4", "red")
+        tall = self.color_clip("tall.mp4", "blue", size="90x160", rate=30)
+        video = self.join(red, tall)
+        self.assertEqual((video["props"]["width"], video["props"]["height"]), (160, 120))
+        self.assertAlmostEqual(video["props"]["duration"], 3, delta=0.05)
+        self.assertColor(self.pixel(video["path"], 2.5), (0, 0, 255))
+        self.assertColor(self.pixel(video["path"], 2.5, x=5), (0, 0, 0))
+
+    def test_video_crossfade_keeps_sound_with_its_own_clip(self):
+        silent = self.color_clip("red.mp4", "red")
+        loud = self.color_clip("loud.mp4", "blue", tone=440)
+        brief = self.color_clip("brief.mp4", "lime", tone=440, tone_seconds=0.5)
+        first = self.join(silent, loud)["path"]
+        self.assertLess(self.loudness(first, 0, 0.9), 3)
+        self.assertGreater(self.loudness(first, 2.1, 2.9), 8)
+        last = self.join(loud, silent)["path"]
+        self.assertGreater(self.loudness(last, 0.1, 0.9), 8)
+        self.assertLess(self.loudness(last, 2.1, 2.9), 3)
+        late = self.join(brief, loud)["path"]
+        self.assertLess(self.loudness(late, 0.7, 0.95), 3)
+        self.assertGreater(self.loudness(late, 2.1, 2.9), 8)
+
+    def test_video_crossfade_needs_clips_long_enough_to_overlap(self):
+        long, short = self.color_clip("red.mp4", "red"), self.color_clip("short.mp4", "blue", seconds=0.8)
+        for clips, duration in (((long, short), 1), ((short, long), 1), ((long, short, long), 0.5)):
+            with self.subTest(clips=clips):
+                res = self.invoke("video.transition.crossfade@1", "video", clips[0],
+                                  {"extra_videos": ",".join(clips[1:]), "duration": duration})
+                self.assertIn("too short", res["error"]["message"])
+                self.assertIn("duration", res["error"]["data"]["fix"])
 
     def test_titles_and_late_subtitle_cues_render_literal_text(self):
         blank = os.path.join(self.tmp, "black.mp4")

@@ -1038,6 +1038,62 @@ def video_timeline_concat(inp, s, out_dir):
     return {"video": _video_out(out, "mp4")}
 
 
+TRANSITIONS = {"fade": "fade", "dissolve": "dissolve",
+               "fade-through-black": "fadeblack", "fade-through-white": "fadewhite",
+               "wipe-left": "wipeleft", "wipe-right": "wiperight", "wipe-up": "wipeup", "wipe-down": "wipedown",
+               "slide-left": "slideleft", "slide-right": "slideright", "slide-up": "slideup", "slide-down": "slidedown"}
+
+
+def video_transition_crossfade(inp, s, out_dir):
+    extras = [p.strip() for p in str(s.get("extra_videos") or "").split(",") if p.strip()]
+    clips = [inp] + (extras or [inp])
+    for c in clips:
+        if not os.path.isfile(c):
+            raise FileNotFoundError(f"video not found: {c}")
+    transition = TRANSITIONS[str(s.get("transition", "fade"))]
+    streams = [_probe(c) for c in clips]
+    first = streams[0]
+    w = max(2, (first["width"] or 320) // 2 * 2)
+    h = max(2, (first["height"] or 240) // 2 * 2)
+    fps = first["fps"] if 1 <= first["fps"] <= 120 else 30     # browser recordings claim 1000
+    overlap = max(1, round(float(s.get("duration", 1.0)) * fps))        # everything below counts in frames
+    lengths = [round(info["duration"] * fps) for info in streams]
+    for idx, length in enumerate(lengths):
+        fades = 1 if idx in (0, len(clips) - 1) else 2      # a clip in the middle fades in and out
+        if length < overlap * fades:
+            raise Stop("video.too-short",
+                       f"clip {idx + 1} is too short: it lasts {length / fps:.2f} s and its transitions need "
+                       f"{overlap * fades / fps:.2f} s", "use a shorter duration or a longer clip")
+    has_audio = any(info["has_audio"] for info in streams)
+    args, filters = [], []
+    for idx, (clip, info, length) in enumerate(zip(clips, streams, lengths)):
+        args += ["-i", clip]
+        seconds = f"{length / fps:.6f}"
+        # xfade needs one size, rate and pixel format, and picture right up to the end of each clip
+        filters.append(f"[{idx}:v:0]{HDR_TO_SDR if info['hdr'] else ''}"
+                       f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                       f"fps={fps:g}:start_time=0,format=yuv420p,tpad=stop=-1:stop_mode=clone,"
+                       f"trim=end_frame={length}[v{idx}]")
+        if has_audio:
+            source = f"[{idx}:a:0]aresample=48000:async=1:first_pts=0," if info["has_audio"] else "anullsrc=r=48000,"
+            filters.append(f"{source}aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=end={seconds}[a{idx}]")
+    picture, sound, end = "[v0]", "[a0]", lengths[0]
+    for idx in range(1, len(clips)):
+        filters.append(f"{picture}[v{idx}]xfade=transition={transition}:duration={overlap / fps:.6f}:"
+                       f"offset={(end - overlap) / fps:.6f}[x{idx}]")
+        picture = f"[x{idx}]"
+        end += lengths[idx] - overlap
+        if has_audio:
+            filters.append(f"{sound}[a{idx}]acrossfade=d={overlap / fps:.6f}:c1=tri:c2=tri[s{idx}]")
+            sound = f"[s{idx}]"
+    filters.append(f"{picture}null[vout]")
+    out = os.path.join(out_dir, "crossfade.mp4")
+    args += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
+    args += ["-map", sound] if has_audio else ["-an"]
+    _run(args + _video_encode_args("mp4") + [out])
+    return {"video": _video_out(out, "mp4")}
+
+
 def video_composite_overlay(inp, s, out_dir):
     ov_path = str(s.get("overlay_path") or "").strip() or inp
     if not os.path.isfile(ov_path):
@@ -1523,6 +1579,7 @@ HANDLERS = {
     "video.transform.reframe": ("video", video_transform_reframe),
     "video.transform.rotate": ("video", video_transform_rotate),
     "video.transform.scale": ("video", video_transform_scale),
+    "video.transition.crossfade": ("video", video_transition_crossfade),
 }
 
 

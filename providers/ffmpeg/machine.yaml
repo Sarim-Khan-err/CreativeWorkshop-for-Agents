@@ -89,8 +89,9 @@ bindings:
   - video.transform.reframe@1
   - video.transform.rotate@1
   - video.transform.scale@1
+  - video.transition.crossfade@1
 
-version: 0.4.1
+version: 0.5.0
 status: experimental
 license: Apache-2.0
 maintainers: []
