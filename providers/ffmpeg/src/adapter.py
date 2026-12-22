@@ -1461,6 +1461,39 @@ def audio_mix_tracks(inp, s, out_dir):
     return {"audio": _audio_out(out, "wav")}
 
 
+def audio_mix_duck(inp, s, out_dir, music):
+    voice_info, music_info = _probe(inp), _probe(music)
+    rate = max(voice_info["sample_rate"], music_info["sample_rate"])
+    stereo = max(voice_info["channels"], music_info["channels"]) > 1
+
+    def even_out(info):
+        # FFmpeg's own mono to stereo step makes the track 3 dB quieter
+        layout = "pan=stereo|c0=c0|c1=c0" if stereo and info["channels"] == 1 else \
+            f"aformat=channel_layouts={'stereo' if stereo else 'mono'}"
+        return f"aresample={rate},aformat=sample_fmts=fltp,{layout}"
+
+    # Loudness ignores the pauses, so a quiet recording ducks the music as much as a loud one.
+    found = re.findall(r"I:\s*(-?[\d.]+) LUFS", _run(["-i", inp, "-map", "0:a:0", "-af", "apad=pad_dur=0.5,ebur128",
+                                                      "-f", "null", "-"]))
+    loudness = float(found[-1]) if found else -70.0
+    gain = -14 - loudness if loudness > -69 else 0      # -70 means silence
+    # The key is the voice with its pauses cut to silence and its words made very loud. Under it the
+    # compressor takes nearly everything away, and `mix` puts back exactly the part that should stay.
+    key = (f"aformat=channel_layouts=mono,volume={gain:.2f}dB,"
+           "agate=threshold=0.025:ratio=9000:range=0:attack=5:release=50,volume=26dB,alimiter=limit=1:level=0,apad")
+    keep = 10 ** (-float(s.get("reduction", 12.0)) / 20)
+    # measured: from this key level the music is fully back after about 3.6 times the release
+    release = float(s.get("fade_back", 1.0)) * 280
+    ends = "first" if s.get("length", "longest") == "voice" else "longest"
+    graph = (f"[0:a:0]{even_out(voice_info)},asplit[voice][words];[words]{key}[key];"
+             f"[1:a:0]{even_out(music_info)},volume={float(s.get('music_volume', 1.0)):.4f}[bed];"
+             f"[bed][key]sidechaincompress=threshold=0.001:ratio=20:attack=20:release={release:.1f}:mix={1 - keep:.5f}[under];"
+             f"[voice][under]amix=inputs=2:duration={ends}:normalize=0,alimiter=limit=0.98:level=0:latency=1[aout]")
+    out = os.path.join(out_dir, "ducked.wav")
+    _run(["-i", inp, "-i", music, "-filter_complex", graph, "-map", "[aout]", "-c:a", "pcm_s16le", out])
+    return {"audio": _audio_out(out, "wav")}
+
+
 HANDLERS = {
     "audio.analyze.loudness": ("audio", audio_analyze_loudness),
     "audio.analyze.silence": ("audio", audio_analyze_silence),
@@ -1484,6 +1517,7 @@ HANDLERS = {
     "audio.master.eq": ("audio", audio_master_eq),
     "audio.master.limit": ("audio", audio_master_limit),
     "audio.master.normalize": ("audio", audio_master_normalize),
+    "audio.mix.duck": ("audio", audio_mix_duck),
     "audio.mix.tracks": ("audio", audio_mix_tracks),
     "audio.mix.volume": ("audio", audio_mix_volume),
     "audio.restore.declick": ("audio", audio_restore_declick),
