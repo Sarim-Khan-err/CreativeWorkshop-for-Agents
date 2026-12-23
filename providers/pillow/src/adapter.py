@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import zipfile
 
 import PIL
@@ -301,6 +302,14 @@ def _visible(image):
     return image.convert("RGBA").getchannel("A").point(lambda a: 255 if a else 0)
 
 
+def _visible_stat(image, rgb):
+    """Statistics for visible pixels, or None if there are no samples."""
+    mask = _visible(image)
+    if mask is not None and mask.getbbox() is None:
+        return None
+    return ImageStat.Stat(rgb, mask)
+
+
 def auto_enhance(image, s):
     mode = s.get("mode", "autocontrast")
     cutoff = float(s.get("cutoff", 1))
@@ -454,7 +463,9 @@ def white_balance(image, s):
     strength = float(s.get("strength", 1.0))
 
     def _op(rgb):
-        stat = ImageStat.Stat(rgb)
+        stat = _visible_stat(image, rgb)
+        if stat is None:
+            return rgb
         if method == "white-patch":
             refs = [max(1.0, float(hi)) for _, hi in stat.extrema]
             target = max(refs)
@@ -482,11 +493,23 @@ def blur(image, s):
 
 
 def sharpen(image, s):
-    return image.filter(ImageFilter.UnsharpMask(
-        radius=float(s.get("radius", 2.0)),
-        percent=int(s.get("percent", 150)),
-        threshold=int(s.get("threshold", 3)),
-    ))
+    radius = float(s.get("radius", 2.0))
+    unsharp = ImageFilter.UnsharpMask(radius=radius, percent=int(s.get("percent", 150)),
+                                      threshold=int(s.get("threshold", 3)))
+    if not _has_alpha(image):
+        return image.filter(unsharp)
+    # Continue the visible colours under transparent pixels, or their hidden colour outlines every edge.
+    rgba, visible = image.convert("RGBA"), _visible(image)
+    rgb = rgba.convert("RGB")
+    if visible.getbbox() is None:
+        return image.copy()
+    nearby = rgba.convert("RGBa").filter(ImageFilter.GaussianBlur(radius)).convert("RGBA")
+    # Far from the artwork too little is left of its colour to read, so fade to the average.
+    average = Image.new("RGB", rgb.size, tuple(round(v) for v in ImageStat.Stat(rgb, visible).mean))
+    under = Image.composite(nearby.convert("RGB"), average, nearby.getchannel("A").point(lambda a: min(255, a * 32)))
+    result = Image.composite(Image.composite(rgb, under, visible).filter(unsharp), rgb, visible)
+    result.putalpha(rgba.getchannel("A"))
+    return result.convert("LA") if image.mode in ("L", "LA") else result
 
 
 def pixelate(image, s):
@@ -575,8 +598,39 @@ def border(image, s):
     return _round_corners(canvas, radius) if radius > 0 else canvas
 
 
+def _plain_text(text):
+    """Write tabs and other odd spaces as a space and drop invisible marks: the built-in font shows a box for them."""
+    kept = []
+    for char in text.replace("\r\n", "\n"):
+        kind = unicodedata.category(char)
+        if char == "\t" or kind == "Zs":
+            char = " "
+        elif char in "\r\v\f\x85" or kind in ("Zl", "Zp"):
+            char = "\n"
+        elif kind == "Cf" or "\ufe00" <= char <= "\ufe0f":  # the last ones only pick a style, as after an emoji
+            char = ""
+        kept.append(char)
+    return "".join(kept)
+
+
+def _text_font(size, text):
+    """The built-in font, once it is known to draw the whole text: it shows a crossed box for what it lacks."""
+    font = ImageFont.load_default(size=size)
+
+    def drawn(char):
+        mask = font.getmask(char)
+        return mask.size, bytes(mask)
+
+    box = drawn("\uffff")
+    missing = "".join(c for c in dict.fromkeys(text) if c != "\n" and drawn(c) == box)
+    if missing:
+        raise ValueError(f"the built-in font cannot draw these characters: {missing[:20]!r}. "
+                         "Use unaccented letters, digits and basic punctuation")
+    return font
+
+
 def composite_text(image, s):
-    text = str(s.get("text", "Sample text"))
+    text = _plain_text(str(s.get("text", "Sample text")))
     size = int(s.get("size", 32))
     fill = _parse_color(s.get("color", "#ffffff"))
     stroke_w = int(s.get("stroke_width", 2))
@@ -587,7 +641,7 @@ def composite_text(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     bbox = draw.multiline_textbbox((0, 0), text, font=font, stroke_width=stroke_w)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     avail_w = max(0, base.width - tw - 2 * margin)
@@ -601,7 +655,7 @@ def composite_text(image, s):
 
 
 def watermark(image, s):
-    text = str(s.get("text", "WATERMARK"))
+    text = _plain_text(str(s.get("text", "WATERMARK")))
     opacity = float(s.get("opacity", 0.35))
     size = int(s.get("size", 28))
     r, g, b, _ = _parse_color(s.get("color", "#ffffff"))
@@ -611,7 +665,7 @@ def watermark(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     bbox = draw.textbbox((0, 0), text, font=font)
     tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
 
@@ -636,14 +690,14 @@ def watermark(image, s):
 
 def typeset_text_image(text_path, s, output_dir):
     with open(text_path, encoding="utf-8") as f:
-        text = f.read().strip() or " "
+        text = _plain_text(f.read()).strip() or " "
     size = int(s.get("size", 36))
     fg = _parse_color(s.get("color", "#111111"))
     bg = _parse_color(s.get("background", "#ffffff"))
     pad_px = int(s.get("padding", 32))
     align = s.get("align", "left")
 
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     scratch = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     # Center and right alignment report float extents; the canvas needs ints.
     bbox = tuple(round(v) for v in scratch.multiline_textbbox((0, 0), text, font=font, align=align))
@@ -661,8 +715,10 @@ def typeset_text_image(text_path, s, output_dir):
 
 def analyze_histogram(image, output_dir):
     rgb = image.convert("RGB")
-    stat = ImageStat.Stat(rgb)
-    raw = rgb.histogram()
+    stat = _visible_stat(image, rgb)  # colours hidden behind transparent pixels are not part of the picture
+    if stat is None:
+        raise ValueError("the image is fully transparent, so it has no colours to measure")
+    raw = stat.h
     channels = {}
     for idx, name in enumerate(("red", "green", "blue")):
         channels[name] = {
@@ -932,12 +988,17 @@ def _load_frames_from_zip(zip_path):
         names = sorted((n for n in zf.namelist() if not n.endswith("/") and n.lower().endswith(img_exts)),
                        key=_natural_name_key)
         for name in names:
-            with Image.open(io.BytesIO(zf.read(name))) as im:
+            data = zf.read(name)
+            if data.startswith(b"\0\5\x16\7"):  # Finder data that macOS zips beside each picture, as "._1.png"
+                continue
+            with Image.open(io.BytesIO(data)) as im:
                 im.load()
-                frames.append((os.path.basename(name), _to_8bit(ImageOps.exif_transpose(im)).convert("RGBA")))
+                frames.append((name, _to_8bit(ImageOps.exif_transpose(im)).convert("RGBA")))
     if not frames:
         raise ValueError("ZIP archive contains no image frames")
-    return frames
+    if len({os.path.basename(name) for name, _ in frames}) == len(frames):
+        return [(os.path.basename(name), im) for name, im in frames]
+    return frames  # walk/1.png and run/1.png: only the full path tells them apart
 
 
 def _gif_frame(frame):
@@ -957,10 +1018,16 @@ def animated_assemble(zip_path, s, output_dir):
     frames = [im for _, im in _load_frames_from_zip(zip_path)]
     w, h = frames[0].size
     norm = [f if f.size == (w, h) else f.resize((w, h), Image.Resampling.LANCZOS) for f in frames]
-    dur_ms = max(16, int(round(1000.0 / fps)))
+    # GIF counts time in 10 ms steps, and players slow a 10 ms frame down to 100 ms.
+    unit = 10 if fmt == "gif" else 1
+    requested = fps
+    fps = min(fps, 50.0) if fmt == "gif" else fps
+    # Round when each frame ends, not how long it lasts, so rounding never adds up.
+    ends = [round(i * 1000.0 / fps / unit) * unit for i in range(len(norm) + 1)]
+    durations = [end - start for start, end in zip(ends, ends[1:])]
     out = os.path.join(output_dir, f"animation.{fmt}")
     if fmt == "webp":
-        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:], duration=dur_ms, loop=loop)
+        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:], duration=durations, loop=loop)
     else:
         options = {"optimize": True}
         if any(f.getchannel("A").getextrema()[0] < 255 for f in norm):
@@ -969,9 +1036,12 @@ def animated_assemble(zip_path, s, output_dir):
         else:
             norm = [f.convert("P", palette=Image.Palette.ADAPTIVE) for f in norm]
         norm[0].save(out, format="GIF", save_all=True, append_images=norm[1:],
-                     duration=dur_ms, loop=loop, **options)
-    return {"path": out, "format": fmt,
-            "props": {"width": w, "height": h, "frames": len(norm), "fps": fps, "format": fmt}}
+                     duration=durations, loop=loop, **options)
+    props = {"width": w, "height": h, "frames": len(norm), "fps": fps, "format": fmt}
+    if fps != requested:
+        props["requested_fps"] = requested
+        props["warnings"] = [f"GIF kept all frames at 50 fps. Use WebP for {requested:g} fps at the original duration."]
+    return {"path": out, "format": fmt, "props": props}
 
 
 def sprite_pack(zip_path, s, output_dir):

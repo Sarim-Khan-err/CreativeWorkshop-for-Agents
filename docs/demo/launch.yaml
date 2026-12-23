@@ -1,0 +1,22 @@
+recipe: demo.launch
+version: 1.0.0
+summary: Make three social clips and a cover from a video and timed captions.
+inputs:
+  clip: Video
+outputs:
+  reel:      { type: Video, from: $reel }
+  square:    { type: Video, from: $square }
+  audiogram: { type: Video, from: $audiogram }
+  cover:     { type: Image, from: $cover }
+steps:
+  track: { use: video.audio.extract, in: $inputs.clip }
+  level: { use: audio.master.normalize, in: $track, with: { target_lufs: -16, true_peak_db: -2 } }
+  sound: { use: audio.edit.fade, in: $level, with: { fade_in: 0.15, fade_out: 1.4 } }
+  mixed: { use: video.audio.replace, in: { video: $inputs.clip, audio: $sound } }
+  tall: { use: video.transform.reframe, in: $mixed, with: { mode: crop, aspect: "9:16", width: 720 } }
+  crop: { use: video.transform.reframe, in: $mixed, with: { mode: crop, aspect: "1:1", width: 960 } }
+  cover: { use: video.frames.thumbnail, in: $tall, with: { time: 7.1 } }
+  wave: { use: video.generate.audiogram, in: { audio: $sound, cover: $cover }, with: { aspect: "9:16", width: 720, color: "#FFF0CA" } }
+  reel: { use: video.subtitle.burn-in, in: $tall, with: { subtitles_path: "docs/demo/launch.srt", style: highlight, highlight_color: "#FFDA73", margin: 16, font_size: 68 } }
+  square: { use: video.subtitle.burn-in, in: $crop, with: { subtitles_path: "docs/demo/launch.srt", style: highlight, highlight_color: "#FFDA73", margin: 11, font_size: 85 } }
+  audiogram: { use: video.subtitle.burn-in, in: $wave, with: { subtitles_path: "docs/demo/launch.srt", style: highlight, highlight_color: "#FFDA73", margin: 16, font_size: 68 } }

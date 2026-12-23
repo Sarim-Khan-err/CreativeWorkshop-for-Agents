@@ -30,7 +30,7 @@ bindings:
   - font.instance.static@1
   - font.subset.characters@1
 
-version: 0.2.2
+version: 0.2.3
 status: experimental
 license: Apache-2.0
 maintainers: []

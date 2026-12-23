@@ -1,4 +1,5 @@
 """Provider tests for Pandoc adapter."""
+import base64
 import json
 import os
 import shutil
@@ -41,13 +42,24 @@ class PandocTests(unittest.TestCase):
         }})[0]["result"]["outputs"]["document"]
         self.assertGreater(os.path.getsize(docx["path"]), 1000)
 
+    def test_html_uses_the_title_of_the_document(self):
+        for front, title in (("---\ntitle: Annual report\n---\n\n", "Annual report"), ("", "Document")):
+            source = os.path.join(self.tmp, "report.md")
+            with open(source, "w", encoding="utf-8") as f:
+                f.write(front + "Hello\n")
+            html = self.call({"method": "invoke", "params": {
+                "capability": "document.convert.markup@1", "settings": {"format": "html"},
+                "inputs": {"document": {"path": source, "format": "md"}}, "output_dir": self.tmp,
+            }})[0]["result"]["outputs"]["document"]
+            with open(html["path"], encoding="utf-8") as f:
+                self.assertIn(f"<title>{title}</title>", f.read())
+
     def test_docx_pictures_are_embedded_in_html(self):
-        picture = os.path.join(self.tmp, "dot.svg")
-        with open(picture, "w", encoding="utf-8") as f:
-            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>')
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>'
+        picture = "data:image/svg+xml;base64," + base64.b64encode(svg).decode()
         source = os.path.join(self.tmp, "picture.md")
         with open(source, "w", encoding="utf-8") as f:
-            f.write(f"![dot]({picture.replace(os.sep, '/')})\n")
+            f.write(f"![dot]({picture})\n")
 
         def convert(path, fmt):
             return self.call({"method": "invoke", "params": {
@@ -57,6 +69,73 @@ class PandocTests(unittest.TestCase):
 
         with open(convert(convert(source, "docx"), "html"), encoding="utf-8") as f:
             self.assertIn('src="data:image/', f.read())
+
+    def test_a_document_cannot_read_other_files(self):
+        private = os.path.join(self.tmp, "private.txt").replace(os.sep, "/")
+        with open(private, "w", encoding="utf-8") as f:
+            f.write("TOP-SECRET")
+        photo = os.path.join(self.tmp, "private.svg").replace(os.sep, "/")
+        with open(photo, "w", encoding="utf-8") as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><desc>TOP-SECRET</desc></svg>')
+        for ext, fmt, text in (("rst", "html", f"Title\n\n.. include:: {private}\n"),
+                               ("rst", "html", f"Title\n\n.. csv-table:: x\n   :file: {private}\n"),
+                               ("tex", "html", f"Title \\input{{{private}}}\n"),
+                               ("org", "html", f'Title\n\n#+INCLUDE: "{private}"\n'),
+                               ("md", "epub", f"Title\n\n![x]({photo})\n")):
+            source, out_dir = os.path.join(self.tmp, f"doc.{ext}"), tempfile.mkdtemp(dir=self.tmp)
+            with open(source, "w", encoding="utf-8") as f:
+                f.write(text)
+            with self.subTest(format=ext, text=text):
+                res = self.call({"method": "invoke", "params": {
+                    "capability": "document.convert.markup@1", "settings": {"format": fmt},
+                    "inputs": {"document": {"path": source, "format": ext}}, "output_dir": out_dir}})[0]
+                self.assertIn("error", res)
+                self.assertIn("embed", res["error"]["data"]["fix"].lower())
+                self.assertNotIn("TOP-SECRET", str(res))
+                self.assertNotIn(private, str(res))
+                self.assertEqual(os.listdir(out_dir), [])
+
+    def test_missing_image_never_replaces_previous_export(self):
+        for ext, text in (("md", "Document\n\n![Flower](missing.png)\n"),
+                          ("html", '<p>Document</p><img src="missing.png" alt="Flower">')):
+            source = os.path.join(self.tmp, "in." + ext)
+            with open(source, "w", encoding="utf-8") as f:
+                f.write(text)
+            for fmt in ("docx", "odt", "epub", "rtf"):
+                with self.subTest(ext=ext, fmt=fmt):
+                    out_dir = tempfile.mkdtemp(dir=self.tmp)
+                    out_path = os.path.join(out_dir, "document." + fmt)
+                    with open(out_path, "wb") as f:
+                        f.write(b"previous export")
+                    res = self.call({"method": "invoke", "params": {
+                        "capability": "document.convert.markup@1", "settings": {"format": fmt},
+                        "inputs": {"document": {"path": source, "format": ext}}, "output_dir": out_dir}})[0]
+                    self.assertIn("error", res)
+                    self.assertIn("embed", res["error"]["data"]["fix"].lower())
+                    with open(out_path, "rb") as f:
+                        self.assertEqual(f.read(32), b"previous export")
+                    self.assertEqual(os.listdir(out_dir), [os.path.basename(out_path)])
+
+    def test_standard_latex_packages_are_not_missing_content(self):
+        # Pandoc reports unavailable .sty files at INFO, even for its own standalone output.
+        source = os.path.join(self.tmp, "example.tex")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(r"\documentclass{article}\usepackage{xcolor}\begin{document}Sample text\end{document}")
+        res = self.call({"method": "invoke", "params": {
+            "capability": "document.convert.markup@1", "settings": {"format": "html"},
+            "inputs": {"document": {"path": source, "format": "tex"}}, "output_dir": self.tmp}})[0]
+        with open(res["result"]["outputs"]["document"]["path"], encoding="utf-8") as f:
+            self.assertIn("Sample text", f.read())
+
+    def test_link_only_html_keeps_the_reference(self):
+        source = os.path.join(self.tmp, "linked.md")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write("![Figure](figure.png)\n")
+        res = self.call({"method": "invoke", "params": {
+            "capability": "document.convert.markup@1", "settings": {"format": "html", "standalone": False},
+            "inputs": {"document": {"path": source, "format": "md"}}, "output_dir": self.tmp}})[0]
+        with open(res["result"]["outputs"]["document"]["path"], encoding="utf-8") as f:
+            self.assertIn('src="figure.png"', f.read())
 
 
 if __name__ == "__main__":

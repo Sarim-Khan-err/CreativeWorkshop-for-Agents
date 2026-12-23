@@ -75,6 +75,33 @@ class PyMuPdfTests(unittest.TestCase):
                         self.assertEqual(doc.get_toc(), [[1, "[redacted]", 1]])
                         self.assertEqual(doc.metadata["title"], "")
 
+    def test_redacts_what_the_page_does_not_show(self):
+        source = os.path.join(self.tmp, "unseen.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((72, 200), "SECRET layer", oc=doc.add_ocg("draft", on=False))
+            page.insert_text((72, 60), "SECRET cropped")
+            page.insert_text((72, 300), "keep")
+            field = fitz.Widget()
+            field.field_type, field.field_name = fitz.PDF_WIDGET_TYPE_COMBOBOX, "n"
+            field.choice_values, field.field_value = ["SECRET", "other"], "other"
+            field.rect = fitz.Rect(72, 400, 350, 430)
+            page.add_widget(field)
+            page.set_cropbox(fitz.Rect(0, 100, 595, 842))
+            doc.save(source)
+        res = self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.redact@1", "settings": {"terms": "secret"},
+            "inputs": {"document": {"path": source}}, "output_dir": self.tmp,
+        }})[0]["result"]["outputs"]["document"]
+        self.assertEqual(res["props"]["redactions"], 3)
+        with fitz.open(res["path"]) as doc:
+            self.assertEqual([layer["on"] for layer in doc.get_ocgs().values()], [False])
+            self.assertEqual(doc[0].get_text().strip(), "keep")
+            for xref in range(1, doc.xref_length()):
+                saved = doc.xref_object(xref).encode() + (doc.xref_stream(xref) or b"" if doc.xref_is_stream(xref) else b"")
+                self.assertNotIn(b"SECRET", saved)
+                self.assertNotIn("SECRET".encode().hex().encode(), saved)
+
     def test_redacts_link_and_bookmark_addresses(self):
         source = os.path.join(self.tmp, "links.pdf")
         area = fitz.Rect(72, 60, 150, 76)

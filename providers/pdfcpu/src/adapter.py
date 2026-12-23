@@ -8,6 +8,8 @@ import sys
 import tempfile
 import zipfile
 
+import pikepdf
+
 PROVIDER = "pdfcpu"
 
 
@@ -67,6 +69,17 @@ def _require_font_chars(text):
                          "Use Latin letters, digits and common punctuation")
 
 
+def _require_plain_pdf(path):
+    """Inspect the active trailer, including direct dictionaries that pdfcpu overlooks."""
+    try:
+        with pikepdf.open(path) as pdf:
+            if not pdf.is_encrypted:
+                return
+    except pikepdf.PasswordError:
+        pass
+    raise ValueError("this PDF is password-protected. Run document.pdf.decrypt on it first")
+
+
 def delete_pages(inp, s, out_dir):
     pages = str(s.get("pages", "2")).strip()
     out = os.path.join(out_dir, "document.pdf")
@@ -87,19 +100,23 @@ def extract_pages(inp, s, out_dir):
     return _doc_out(out, out_dir)
 
 
+def _require_match(inp, pages, out_dir):
+    """Some commands exit 0 when no page matches; trim writes an empty file for the same selection."""
+    probe = os.path.join(out_dir, "selection.pdf")
+    _run(["trim", "--pages", pages, "--", inp, probe], out_dir)
+    matched = os.path.getsize(probe)
+    os.remove(probe)
+    if not matched:
+        raise ValueError(f"page selection {pages!r} matches no page in this PDF")
+
+
 def rotate(inp, s, out_dir):
     deg = str(int(s.get("degrees", 90)))
     pages = (s.get("pages") or "").strip()
     out = os.path.join(out_dir, "document.pdf")
     args = ["rotate"]
     if pages:
-        # rotate exits 0 when no page matches; trim writes an empty file for the same selection
-        probe = os.path.join(out_dir, "selection.pdf")
-        _run(["trim", "--pages", pages, "--", inp, probe], out_dir)
-        matched = os.path.getsize(probe)
-        os.remove(probe)
-        if not matched:
-            raise ValueError(f"page selection {pages!r} matches no page in this PDF")
+        _require_match(inp, pages, out_dir)
         args += ["--pages", pages]
     args += ["--", inp, deg, out]
     _run(args, out_dir)
@@ -112,24 +129,6 @@ def encrypt(inp, s, out_dir):
     out = os.path.join(out_dir, "document.pdf")
     _run(["encrypt", "--mode", "aes", "--key", "256", "--upw", upw, "--opw", opw, "--", inp, out], out_dir)
     return _doc_out(out, out_dir, {"encrypted": True})
-
-
-def decrypt(inp, s, out_dir):
-    pw = str(s.get("password", "secret"))
-    out = os.path.join(out_dir, "document.pdf")
-    env = _isolated_env(out_dir)
-    proc = subprocess.run([_bin(), "-c", "disable", "decrypt", "--upw", pw, "--", inp, out],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
-    if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout).lower()
-        if "not encrypted" in msg:
-            shutil.copyfile(inp, out)
-            return _doc_out(out, out_dir, {"was_encrypted": False})
-        proc2 = subprocess.run([_bin(), "-c", "disable", "decrypt", "--opw", pw, "--", inp, out],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
-        if proc2.returncode != 0:
-            raise RuntimeError(f"pdfcpu decrypt failed: {(proc2.stderr or proc2.stdout).strip()[-300:]}")
-    return _doc_out(out, out_dir, {"was_encrypted": True})
 
 
 def page_numbers(inp, s, out_dir):
@@ -207,6 +206,8 @@ def pdf_split(inp, s, out_dir):
 
 def extract_images(inp, s, out_dir):
     pages = str(s.get("pages") or "").strip()
+    if pages:
+        _require_match(inp, pages, out_dir)
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
         args = ["extract", "--mode", "image"]
@@ -229,6 +230,8 @@ def pdf_merge(inp, s, out_dir):
     for src in sources:
         if not os.path.isfile(src):
             raise FileNotFoundError(f"PDF not found: {src}")
+        if src != inp:
+            _require_plain_pdf(src)
     out = os.path.join(out_dir, "merged.pdf")
     args = ["merge"]
     if not bool(s.get("bookmarks", True)):
@@ -248,7 +251,6 @@ HANDLERS = {
     "document.pdf.rotate": rotate,
     "document.pdf.split": pdf_split,
     "document.pdf.encrypt": encrypt,
-    "document.pdf.decrypt": decrypt,
     "document.pdf.page-numbers": page_numbers,
     "document.pdf.watermark": watermark,
     "document.pdf.read-form": read_form,
@@ -259,6 +261,7 @@ def invoke(params):
     cap = params["capability"].split("@")[0]
     if cap not in HANDLERS:
         raise LookupError(cap)
+    _require_plain_pdf(params["inputs"]["document"]["path"])
     return {"outputs": HANDLERS[cap](params["inputs"]["document"]["path"],
                                      params.get("settings") or {}, params["output_dir"])}
 

@@ -1,7 +1,7 @@
 machine: qpdf
 kind: provider
 implements: provider-protocol@1
-summary: Structural PDF repair, web linearization, and form/annotation flattening powered by QPDF.
+summary: Structural PDF repair, web linearization, form/annotation flattening, and password removal powered by QPDF.
 
 upstream:
   repo: https://github.com/qpdf/qpdf
@@ -22,8 +22,9 @@ fusable: false
 bindings:
   - document.pdf.repair@1
   - document.pdf.flatten@1
+  - document.pdf.decrypt@1
 
-version: 0.1.0
+version: 0.1.1
 status: experimental
 license: Apache-2.0
 maintainers: []

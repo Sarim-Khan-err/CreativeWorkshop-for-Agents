@@ -1,6 +1,7 @@
 """qpdf provider (via pikepdf / libqpdf): speaks provider-protocol@1."""
 import json
 import os
+import shutil
 import sys
 
 import pikepdf
@@ -29,9 +30,36 @@ def flatten(inp, s, out_dir):
                          "props": {"pages": pages, "flattened": True, "bytes": os.path.getsize(out)}}}
 
 
+def decrypt(inp, s, out_dir):
+    out = os.path.join(out_dir, "document.pdf")
+    password = str(s.get("password", "secret"))
+    # Encode the supplied text losslessly for modern and legacy PDF readers.
+    spellings = [password.encode("utf-8")]
+    if not password.isascii() and all(ord(c) <= 255 for c in password):
+        spellings.append(password.encode("latin-1"))
+    for spelling in spellings:
+        try:
+            pdf = pikepdf.open(inp, password=spelling)
+            break
+        except pikepdf.PasswordError:
+            continue
+    else:
+        raise ValueError("the password does not open this PDF; check it and try again")
+    with pdf:
+        pages, locked = len(pdf.pages), pdf.is_encrypted
+        if locked:
+            pdf.save(out)  # saving drops the encryption
+    if not locked:
+        shutil.copyfile(inp, out)
+    return {"document": {"path": out, "format": "pdf",
+                         "props": {"format": "pdf", "bytes": os.path.getsize(out), "pages": pages,
+                                   "was_encrypted": locked}}}
+
+
 HANDLERS = {
     "document.pdf.repair": repair,
     "document.pdf.flatten": flatten,
+    "document.pdf.decrypt": decrypt,
 }
 
 

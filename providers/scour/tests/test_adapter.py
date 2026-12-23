@@ -72,6 +72,18 @@ class TestScourAdapter(unittest.TestCase):
                 })
                 self.assertEqual(result["outputs"]["vector"]["props"]["viewBox"], expected)
 
+    def test_crop_keeps_embedded_pictures(self):
+        with open(self.svg, "w", encoding="utf-8") as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="10" y="10" width="10" height="10"/>'
+                    '<image x="30" y="30" width="50" height="50" href="photo.png"/></svg>')
+        result = adapter.invoke({
+            "capability": "vector.svg.crop-to-content@1",
+            "inputs": {"vector": {"path": self.svg, "format": "svg"}},
+            "settings": {},
+            "output_dir": self.tmp.name,
+        })
+        self.assertEqual(result["outputs"]["vector"]["props"]["viewBox"], "10 10 70 70")
+
     def test_crop_stops_at_runaway_use(self):
         levels = "".join(f'<g id="l{i}"><use href="#l{i - 1}"/><use href="#l{i - 1}"/></g>' for i in range(1, 40))
         with open(self.svg, "w", encoding="utf-8") as f:
@@ -102,6 +114,35 @@ class TestScourAdapter(unittest.TestCase):
                     self.assertIn(f"<style>{expected}</style>", f.read())
         with open(self.svg, encoding="utf-8") as f:
             self.assertEqual(adapter._properties(f.read())["colors"], 2)
+
+    def recolor(self, body, settings):
+        src = os.path.join(self.tmp.name, "spelled.svg")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9">{body}</svg>')
+        vector = adapter.invoke({"capability": "vector.svg.recolor@1", "inputs": {"vector": {"path": src}},
+                                 "settings": settings, "output_dir": self.tmp.name})["outputs"]["vector"]
+        with open(vector["path"], encoding="utf-8") as f:
+            return vector["props"]["replaced"], f.read()
+
+    def test_recolor_matches_every_spelling_of_a_colour(self):
+        spellings = ("#f00", "#F00F", "#ff0000", "#FF0000ff", "red", "Red", "rgb(255,0,0)", "rgb( 255 , 0 , 0 )",
+                     "rgb(255 0 0)", "rgb(100%, 0%, 0%)", "rgba(255, 0, 0, 1)", "rgb(255 0 0 / 100%)")
+        for wanted in spellings:
+            for written in spellings:
+                with self.subTest(wanted=wanted, written=written):
+                    body = f'<style>.a{{fill:{written}}}</style><path fill="{written}" style="stroke: {written}"/>'
+                    count, svg = self.recolor(body, {"from_color": wanted, "to_color": "#0000ff"})
+                    self.assertEqual((count, svg.count("#0000ff")), (3, 3))
+
+    def test_recolor_leaves_other_colours_as_written(self):
+        others = ("none", "currentColor", "inherit", "url(#red)", "rgba(255, 0, 0, 0.5)", "#ff000080", "#f008",
+                  "rgb(255/0/0)", "rgb(255,,0,0)", "rgb(255, 0 0)", "rgba(255, 0, 0, NaN)",
+                  "rgb(255 0 0 1)", "rgb(255 0 0 / 1 /)", "rgb(254, 0, 0)", "darkred", "rgb(var(--r))", "rgb()", "rgb(255, 0)", "rgb(a, b, c)", "#ff00", "#ff00000")
+        for other in others:
+            with self.subTest(other=other):
+                count, svg = self.recolor(f'<path fill="{other}"/>', {"from_color": "#ff0000", "to_color": "#0000ff"})
+                self.assertEqual(count, 0)
+                self.assertIn(f'fill="{other}"', svg)
 
     def test_optimize_recolor_crop(self):
         out_dir = os.path.join(self.tmp.name, "out")

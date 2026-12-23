@@ -17,16 +17,45 @@ ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
 _NUM_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 
+def _channel(text, full):
+    """One number of an rgb() colour, as a share of its full value from 0 to 1."""
+    number = text.removesuffix("%")
+    if not _NUM_RE.fullmatch(number) or not math.isfinite(float(number)):
+        raise ValueError("invalid colour channel")
+    share = float(number) / (100 if text.endswith("%") else full)
+    return max(0.0, min(1.0, share))
+
+
 def _norm_hex(val):
+    """One spelling for each solid colour: red, #f00, #ff0000ff and rgb(255, 0, 0) are all #ff0000.
+
+    Anything else, see-through colours included, keeps its own spelling.
+    """
     if not val:
         return ""
     s = val.strip().lower()
-    if s.startswith("#"):
-        h = s[1:]
-        if len(h) == 3 and all(c in "0123456789abcdef" for c in h):
-            return "#" + "".join(c * 2 for c in h)
-        if len(h) == 6 and all(c in "0123456789abcdef" for c in h):
-            return "#" + h
+    solid = scour_mod.colors.get(s, s)
+    if re.fullmatch(r"#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})", solid):
+        h = solid[1:]
+        if len(h) < 6:
+            h = "".join(c * 2 for c in h)
+        return "#" + h[:6] if h[6:] in ("", "ff") else s
+    rgb = re.fullmatch(r"rgba?\(([^()]*)\)", solid)
+    if rgb:
+        if "," in rgb[1]:
+            parts = [part.strip() for part in rgb[1].split(",")]
+        else:
+            channels, slash, alpha = rgb[1].partition("/")
+            parts = channels.split()
+            if len(parts) != 3:
+                return s
+            if slash:
+                parts.append(alpha.strip())
+        try:
+            if len(parts) == 3 or (len(parts) == 4 and _channel(parts[3], 1) == 1):
+                return "#" + "".join(f"{math.floor(_channel(part, 255) * 255 + 0.5):02x}" for part in parts[:3])
+        except ValueError:  # not numbers, such as rgb(var(--brand))
+            pass
     return s
 
 
@@ -301,7 +330,7 @@ def _crop_svg(svg_text, padding):
     for elem, (a, b, c, d, e, f) in _walk(root):
         tag = elem.tag.split("}")[-1].lower()
         pts = []
-        if tag == "rect":
+        if tag in ("rect", "image"):
             x, y = _f(elem.attrib.get("x")), _f(elem.attrib.get("y"))
             w, h = _f(elem.attrib.get("width")), _f(elem.attrib.get("height"))
             if w > 0 and h > 0:

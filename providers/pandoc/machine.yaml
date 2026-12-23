@@ -46,7 +46,7 @@ fusable: false
 bindings:
   - document.convert.markup@1
 
-version: 0.1.0
+version: 0.1.1
 status: experimental
 license: Apache-2.0
 maintainers: []
