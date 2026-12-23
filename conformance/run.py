@@ -42,10 +42,16 @@ CAPABILITY_FIXTURES = {
     "document.extract.tables": os.path.join(ROOT, "conformance", "fixtures", "document", "table.pdf"),
     "document.convert.markdown-to-pdf": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.md"),
     "video.analyze.track-faces": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
+    "video.effects.blur-faces": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
+    "video.effects.hide-areas": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
     "video.transform.reframe-smart": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
     "image.analyze.text": os.path.join(ROOT, "conformance", "fixtures", "image", "text-sample.png"),
     "image.animated.optimize": os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif"),
     "image.animated.extract-frames": os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif"),
+}
+
+EXTRA_FIXTURES = {      # when a second input needs more than any file of its type
+    "video.effects.hide-areas": {"areas": os.path.join(ROOT, "conformance", "fixtures", "data", "areas.json")},
 }
 
 
@@ -66,6 +72,7 @@ for block in registry.blocks():
         try:
             fixture = CAPABILITY_FIXTURES.get(block["id"], FIXTURES[in_type])
             extra = {name: FIXTURES[p["type"]] for name, p in block["inputs"].items() if not p.get("primary")}
+            extra.update(EXTRA_FIXTURES.get(block["id"], {}))
             result = pipeline.run(block["id"], [fixture], extra)[0]
             assert list(result["outputs"]) == list(block["outputs"]) or impl["kind"] == "recipe", "outputs differ from the contract"
             for name, promise in block["outputs"].items():

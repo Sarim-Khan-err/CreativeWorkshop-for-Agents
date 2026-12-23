@@ -19,6 +19,7 @@ FIRST = {
     "merge pdfs": "document.pdf.merge",
     "combine pdf files": "document.pdf.merge",
     "make video vertical": ("video.transform.reframe", "video.transform.reframe-smart", "video.social.vertical-reel"),
+    "blur faces in a video": "video.effects.blur-faces",
     "caption my video": ("video.subtitle.burn-in", "video.subtitle.add-track", "video.social.post-kit"),
     "remove background": "image.background.remove",
     "remove the background from this photo": "image.background.remove",

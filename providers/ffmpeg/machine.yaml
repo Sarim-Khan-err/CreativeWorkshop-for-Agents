@@ -68,6 +68,7 @@ bindings:
   - video.composite.stack@1
   - video.composite.text-overlay@1
   - video.effects.fade@1
+  - video.effects.hide-areas@1
   - video.encode.change-frame-rate@1
   - video.encode.compress@1
   - video.format.convert@1
@@ -92,7 +93,7 @@ bindings:
   - video.transform.scale@1
   - video.transition.crossfade@1
 
-version: 0.6.0
+version: 0.7.0
 status: experimental
 license: Apache-2.0
 maintainers: []

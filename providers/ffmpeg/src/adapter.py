@@ -20,6 +20,7 @@ import imageio_ffmpeg
 from fontTools.ttLib import TTFont
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+import areas as hiding  # noqa: E402
 import camera  # noqa: E402
 
 PROVIDER = "ffmpeg"
@@ -608,6 +609,71 @@ def video_effects_fade(inp, s, out_dir):
     return {"video": _video_out(out, "mp4")}
 
 
+def _run_with_pictures(args, pictures):
+    """Run FFmpeg while handing it raw pictures on its input, until it has had enough of them."""
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen([FFMPEG, "-hide_banner", "-y", "-nostdin"] + _even_frame(args), stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=log)
+        try:
+            for picture in pictures:
+                proc.stdin.write(picture)
+        except OSError:      # it closed its input: the video has ended, or it failed and says why below
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            code = proc.wait()
+        if code != 0:
+            log.seek(0)
+            tail = "\n".join(log.read().decode("utf-8", "replace").strip().splitlines()[-8:])
+            raise RuntimeError(f"ffmpeg failed (exit {code}): {tail}")
+
+
+def _area_tracks(path):
+    """[[(time, x, y, width, height)]] from the file video.analyze.track-faces writes, or one that calls them areas."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        tracks = [[tuple(float(v) for v in box) for box in area["boxes"]] for area in data.get("faces", data.get("areas"))]
+        if any(len(box) != 5 or not all(map(math.isfinite, box)) for track in tracks for box in track):
+            raise ValueError("a box is not five numbers")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise Stop("video.no-areas-given", "hiding areas needs to know where they are",
+                   "give it the result of video.analyze.track-faces as areas, or a file such as "
+                   '{"areas": [{"boxes": [[time, x, y, width, height]]}]} with seconds and fractions of the picture') from None
+    return [sorted(track) for track in tracks if track]
+
+
+def video_effects_hide_areas(inp, s, out_dir, areas):
+    tracks = _area_tracks(areas)
+    if not tracks:
+        raise Stop("video.nothing-to-hide", "no area was found, so nothing in this video would be hidden",
+                   "check the video: if there is something to hide, look again with a lower confidence or give the areas yourself")
+    info = _probe(inp)
+    width, height = info["width"], info["height"]
+    grow, style = float(s.get("grow", 0.3)), s.get("style", "blur")
+    # Averaging into a few large cells throws the detail away for good; a light blur could be undone.
+    # The largest area sets the cell size, so smaller ones keep even less.
+    largest = max(max(box[3] * width, box[4] * height) for track in tracks for box in track) * (1 + 2 * grow)
+    cell = max(largest / 6, max(width, height) / 40)
+    cells = f"scale={max(1, round(width / cell))}:{max(1, round(height / cell))}:flags=area"
+    hidden = {"blur": f"{cells},scale={width}:{height}:flags=bilinear",
+              "pixelate": f"{cells},scale={width}:{height}:flags=neighbor",
+              "cover": "drawbox=c=black:t=fill"}[style]
+    rate, shrink = 30, min(1.0, 320 / max(width, height))
+    size = (max(2, round(width * shrink)), max(2, round(height * shrink)))
+    graph = (f"[0:v]{_sdr(info)}setsar=1,split[seen][copy];[copy]{hidden}[hidden];"
+             f"[1:v]settb=1/90000,setpts=PTS+({_first_picture(inp) - 0.004:.4f})/TB,scale={width}:{height}:flags=bilinear[mask];"
+             "[hidden][mask]alphamerge=shortest=1[patch];[seen][patch]overlay=shortest=1[v]")
+    out = os.path.join(out_dir, "video.mp4")
+    _run_with_pictures(["-i", inp, "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{size[0]}x{size[1]}", "-r", str(rate), "-i", "pipe:0",
+                        "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"] + _video_encode_args(crf=19) + [out],
+                       hiding.masks(tracks, size, rate, grow, float(s.get("linger", 0.3)), s.get("shape", "box") == "oval"))
+    return {"video": _video_out(out, "mp4")}
+
+
 def video_encode_change_fps(inp, s, out_dir):
     fps = float(s.get("fps", 24))
     out = os.path.join(out_dir, "video.mp4")
@@ -828,6 +894,13 @@ def _blur_fill(tw, th):
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
 
 
+def _first_picture(inp):
+    """When the first picture is shown, on the file's own clock, which need not start at zero."""
+    first = re.search(r"pts_time:(-?[\d.]+)", _run(["-i", inp, "-map", "0:V:0", "-vf", "showinfo", "-frames:v", "1",
+                                                    "-f", "null", "-"]))
+    return float(first.group(1)) if first else 0.0
+
+
 def _follow(inp, faces, sdr, tw, th, out, out_dir):
     """Crop around the faces shot by shot; shots that cannot be framed show the whole picture over blur."""
     try:
@@ -857,9 +930,7 @@ def _follow(inp, faces, sdr, tw, th, out, out_dir):
         return
 
     # one line per straight camera move; times are shifted to the clock of a file that does not start at zero
-    first = re.search(r"pts_time:(-?[\d.]+)", _run(["-i", inp, "-map", "0:V:0", "-vf", "showinfo", "-frames:v", "1",
-                                                    "-f", "null", "-"]))
-    zero = (float(first.group(1)) if first else 0.0) - 0.004
+    zero = _first_picture(inp) - 0.004
     axis, lines = "x" if sideways else "y", []
     for path in filter(None, paths):
         for (t0, a), (t1, b) in zip(path, path[1:]):
@@ -1744,6 +1815,7 @@ HANDLERS = {
     "video.composite.stack": ("video", video_composite_stack),
     "video.composite.text-overlay": ("video", video_composite_text_overlay),
     "video.effects.fade": ("video", video_effects_fade),
+    "video.effects.hide-areas": ("video", video_effects_hide_areas),
     "video.encode.change-frame-rate": ("video", video_encode_change_fps),
     "video.encode.compress": ("video", video_encode_compress),
     "video.format.convert": ("video", video_format_convert),
