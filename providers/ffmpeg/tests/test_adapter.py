@@ -18,6 +18,7 @@ import zipfile
 import imageio_ffmpeg
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+import areas  # noqa: E402
 import camera  # noqa: E402
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
@@ -1148,10 +1149,13 @@ class HideAreasTests(unittest.TestCase):
         subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", checks, "-f", "lavfi", "-i", "sine=d=2", "-crf", "10",
                         "-pix_fmt", "yuv420p", *extra, path], check=True, capture_output=True)
 
-    def hide(self, tracks, settings=None, video=None, key="faces"):
+    def hide(self, tracks, settings=None, video=None, key="faces", brief=None):
         areas = os.path.join(tempfile.mkdtemp(dir=self.tmp), "areas.json")
         with open(areas, "w", encoding="utf-8") as f:
-            json.dump({key: [{"boxes": boxes} for boxes in tracks]}, f)
+            data = {key: [{"boxes": boxes} for boxes in tracks]}
+            if brief:
+                data["brief"] = [{"boxes": brief}]
+            json.dump(data, f)
         request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
             "capability": "video.effects.hide-areas@1", "settings": settings or {}, "output_dir": os.path.dirname(areas),
             "inputs": {"video": {"path": video or self.video}, "areas": {"path": areas}}}}
@@ -1208,6 +1212,46 @@ class HideAreasTests(unittest.TestCase):
             frames = self.frames([[[0, *small], [1.9, *small]], [[0, *large], [1.9, *large]]], {"style": style})
             for box in (small, large):
                 self.assertLess(self.contrast(frames[9], *box), 70)
+
+    def test_masks_cover_turns_inside_a_single_mask_interval(self):
+        track = [(t, x, 0.4, 0.1, 0.1) for t, x in [(0, 0.05), (0.02, 0.8), (0.04, 0.05)]]
+        first = next(areas.masks([track], (320, 180), 30, 0, 0, False))
+        for x in (0.1, 0.55, 0.85):
+            self.assertEqual(first[81 * 320 + round(x * 320)], 255)
+        self.assertEqual(first[10], 0)
+
+    def test_brief_second_face_is_hidden_alongside_a_steady_face(self):
+        steady, brief = (0.1, 0.2, 0.1, 0.2), (0.7, 0.2, 0.1, 0.2)
+        frames = self.frames([[[0, *steady], [1.9, *steady]]], {"style": "cover"}, brief=[[1, *brief]])
+        for box in (steady, brief):
+            self.assertLess(self.contrast(frames[10], *box), 70)
+        self.assertGreater(self.contrast(frames[0], *brief), 180)
+
+    def test_invalid_or_unusable_tracks_do_not_export_a_clean_copy(self):
+        for box in ((0, 0, 0, 0, 0.2), (0, 0, 0, 0.2, -0.1), (-1, 0, 0, 0.1, 0.1),
+                    (0, 1.2, 0.3, 0.1, 0.1), (0, 0.4, -0.6, 0.2, 0.2), (5, 0.1, 0.1, 0.2, 0.2)):
+            with self.subTest(box=box):
+                self.assertIn("error", self.hide([[box]]))
+
+    def test_a_time_in_the_audio_tail_cannot_hide_a_picture(self):
+        source = os.path.join(self.tmp, "long-audio.mp4")
+        self.make(source, "-vf", "trim=duration=0.5")
+        result = self.hide([[[1.4, 0.1, 0.2, 0.1, 0.2]]], video=source)
+        self.assertEqual(result["error"]["data"]["code"], "video.nothing-to-hide")
+
+    def test_hiding_a_single_moment_covers_the_picture_on_screen(self):
+        area = (0.4, 0.3, 0.15, 0.2)
+        frames = self.frames([[[0.58, *area]]], {"style": "cover", "linger": 0})
+        self.assertLess(self.contrast(frames[5], *area), 70)
+        self.assertGreater(self.contrast(frames[8], *area), 180)
+
+    def test_non_square_pixels_keep_their_display_shape(self):
+        source = os.path.join(self.tmp, "wide.mp4")
+        self.make(source, "-vf", "setsar=16/15")
+        result = self.hide([[[0, 0.1, 0.1, 0.2, 0.2]]], video=source)
+        out = result["result"]["outputs"]["video"]["path"]
+        info = subprocess.run([FFMPEG, "-hide_banner", "-i", out], capture_output=True, text=True).stderr
+        self.assertIn("SAR 16:15", info)
 
     def test_an_area_at_the_edge_of_the_picture(self):
         for box in ((-0.05, -0.05, 0.2, 0.2), (0.9, 0.9, 0.2, 0.2)):

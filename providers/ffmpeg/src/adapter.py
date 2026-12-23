@@ -610,40 +610,59 @@ def video_effects_fade(inp, s, out_dir):
 
 
 def _run_with_pictures(args, pictures):
-    """Run FFmpeg while handing it raw pictures on its input, until it has had enough of them."""
+    """Stream masks until the encoder finishes. Propagate failures while building a mask."""
     with tempfile.TemporaryFile() as log:
-        proc = subprocess.Popen([FFMPEG, "-hide_banner", "-y", "-nostdin"] + _even_frame(args), stdin=subprocess.PIPE,
+        proc = subprocess.Popen([FFMPEG, "-loglevel", "error", "-y", "-nostdin"] + _even_frame(args), stdin=subprocess.PIPE,
                                 stdout=subprocess.DEVNULL, stderr=log)
         try:
             for picture in pictures:
-                proc.stdin.write(picture)
-        except OSError:      # it closed its input: the video has ended, or it failed and says why below
-            pass
+                try:
+                    proc.stdin.write(picture)
+                except BrokenPipeError:   # FFmpeg stopped consuming masks. Check its exit status below.
+                    break
+        except BaseException:
+            proc.kill()
+            raise
         finally:
             try:
                 proc.stdin.close()
-            except OSError:
+            except BrokenPipeError:
                 pass
-            code = proc.wait()
+            finally:
+                code = proc.wait()
         if code != 0:
-            log.seek(0)
+            log.seek(max(0, log.tell() - 8192))
             tail = "\n".join(log.read().decode("utf-8", "replace").strip().splitlines()[-8:])
             raise RuntimeError(f"ffmpeg failed (exit {code}): {tail}")
+        log.seek(0)
+        if not any(line.startswith(b"lavfi.bbox.w=") for line in log):
+            raise Stop("video.nothing-to-hide", "no mask was visible on any video frame",
+                       "check the times against the pictures, especially if the sound keeps playing longer")
 
 
 def _area_tracks(path):
-    """[[(time, x, y, width, height)]] from the file video.analyze.track-faces writes, or one that calls them areas."""
+    """Each row is time, x, y, width, height. Partially visible boxes may extend over an edge."""
     try:
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
-        tracks = [[tuple(float(v) for v in box) for box in area["boxes"]] for area in data.get("faces", data.get("areas"))]
-        if any(len(box) != 5 or not all(map(math.isfinite, box)) for track in tracks for box in track):
-            raise ValueError("a box is not five numbers")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise Stop("video.no-areas-given", "hiding areas needs to know where they are",
+        areas = data["faces"] + data.get("brief", []) if "faces" in data else data["areas"]
+        tracks = []
+        for area in areas:
+            track = []
+            for box in area["boxes"]:
+                if not isinstance(box, list) or len(box) != 5 or not all(type(v) in (int, float) and math.isfinite(v) for v in box):
+                    raise ValueError("a box needs five finite numbers")
+                t, x, y, w, h = box
+                if t < 0 or w <= 0 or h <= 0:
+                    raise ValueError("invalid time or size")
+                track.append(tuple(box))
+            if track:
+                tracks.append(sorted(track))
+        return tracks
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        raise Stop("video.no-areas-given", "hiding areas needs a non-negative time and a positive size for each box",
                    "give it the result of video.analyze.track-faces as areas, or a file such as "
                    '{"areas": [{"boxes": [[time, x, y, width, height]]}]} with seconds and fractions of the picture') from None
-    return [sorted(track) for track in tracks if track]
 
 
 def video_effects_hide_areas(inp, s, out_dir, areas):
@@ -653,6 +672,14 @@ def video_effects_hide_areas(inp, s, out_dir, areas):
                    "check the video: if there is something to hide, look again with a lower confidence or give the areas yourself")
     info = _probe(inp)
     width, height = info["width"], info["height"]
+    if not info["has_video"] or not width or not height:
+        raise Stop("video.no-pictures", "no video frames were found", "give a file that has a video track")
+    duration = info["duration"]
+    for track in tracks:
+        if not any((not duration or t < duration) and x < 1 and y < 1 and x + w > 0 and y + h > 0
+                   for t, x, y, w, h in track):
+            raise Stop("video.nothing-to-hide", "an area never appears inside this video",
+                       "check the times in seconds and the box coordinates as fractions of the picture")
     grow, style = float(s.get("grow", 0.3)), s.get("style", "blur")
     # Averaging into a few large cells throws the detail away for good; a light blur could be undone.
     # The largest area sets the cell size, so smaller ones keep even less.
@@ -664,13 +691,18 @@ def video_effects_hide_areas(inp, s, out_dir, areas):
               "cover": "drawbox=c=black:t=fill"}[style]
     rate, shrink = 30, min(1.0, 320 / max(width, height))
     size = (max(2, round(width * shrink)), max(2, round(height * shrink)))
-    graph = (f"[0:v]{_sdr(info)}setsar=1,split[seen][copy];[copy]{hidden}[hidden];"
+    # Only count a mask where it meets an actual picture. Audio can outlast the last picture.
+    graph = (f"[0:V:0]{_sdr(info)}split[seen][copy];[copy]{hidden}[hidden];"
              f"[1:v]settb=1/90000,setpts=PTS+({_first_picture(inp) - 0.004:.4f})/TB,scale={width}:{height}:flags=bilinear[mask];"
-             "[hidden][mask]alphamerge=shortest=1[patch];[seen][patch]overlay=shortest=1[v]")
+             "[hidden][mask]alphamerge=shortest=1,split[patch][check];"
+             "[check]alphaextract,bbox=min_val=1,metadata=mode=select:key=lavfi.bbox.w,trim=end_frame=1,"
+             r"metadata=mode=print:key=lavfi.bbox.w:file='pipe\:2',nullsink;"
+             "[seen][patch]overlay=shortest=1[v]")
     out = os.path.join(out_dir, "video.mp4")
     _run_with_pictures(["-i", inp, "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{size[0]}x{size[1]}", "-r", str(rate), "-i", "pipe:0",
                         "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"] + _video_encode_args(crf=19) + [out],
-                       hiding.masks(tracks, size, rate, grow, float(s.get("linger", 0.3)), s.get("shape", "box") == "oval"))
+                       hiding.masks(tracks, size, rate, grow, float(s.get("linger", 0.3)), s.get("shape", "box") == "oval",
+                                    frame_duration=1 / (info["fps"] or rate)))
     return {"video": _video_out(out, "mp4")}
 
 

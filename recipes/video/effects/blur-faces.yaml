@@ -1,6 +1,6 @@
 recipe: video.effects.blur-faces
 version: 1.0.0
-summary: Find the faces in a video and blur them for privacy, following each one as it moves.
+summary: Blur detected faces as they move. Review the result before sharing because detection can miss faces.
 inputs: { video: Video }
 outputs:
   video: { type: Video, from: $hidden }

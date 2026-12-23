@@ -5,39 +5,44 @@ hiding more: each mask covers an area from where it is to where it is about to b
 mask's pixel count as whole ones.
 """
 import math
+from bisect import bisect_left, bisect_right
 
 
-def masks(tracks, size, rate, grow, linger, oval):
+def masks(tracks, size, rate, grow, linger, oval, frame_duration=0):
     """Yield one grey picture (0 shown, 255 hidden) for each 1/rate of a second, without end.
 
     tracks  [[(time, x, y, width, height)]] with boxes as fractions of the picture
     size    width and height of a mask, in pixels
     """
-    spans = [(track[0][0] - linger, track[-1][0] + linger, track) for track in tracks]
+    spans = [(track[0][0] - linger, track[-1][0] + linger, track, [box[0] for box in track]) for track in tracks]
     clear = bytes(size[0] * size[1])
     n = 0
     while True:
-        # a little early and late: clocks in files are rounded, and a sighting counts for its whole picture
-        start, end = n / rate - 0.01, (n + 1) / rate + 0.01
+        # A little early and late: file clocks are rounded, and a sighting counts for its whole picture.
+        start = n / rate - 0.01
+        end = n / rate + max(1 / rate, frame_duration) + 0.01
         mask = None
-        for first, last, track in spans:
+        for first, last, track, times in spans:
             if start <= last and end >= first:
-                mask = mask or bytearray(clear)
-                times = [min(max(t, first), last) for t in (start, end)]
-                _paint(mask, size, _around([box for t in times for box in _at(track, t)]), grow, oval)
-        yield bytes(mask) if mask else clear
+                if mask is None:
+                    mask = bytearray(clear)
+                a, b = max(start, first), min(end, last)
+                left, right = bisect_left(times, a), bisect_right(times, b)
+                # A fast turn or a change of size can reach beyond both interpolated endpoints.
+                boxes = [box[1:] for box in track[left:right]]
+                boxes += _at(track, a, left) + _at(track, b, right)
+                _paint(mask, size, _around(boxes), grow, oval)
+        yield bytes(mask) if mask is not None else clear
         n += 1
 
 
-def _at(track, t):
-    """The boxes to hide at a time: one between two sightings; before the first and after the last, where the
-    area was seen and where it was heading."""
+def _at(track, t, index):
+    """Interpolate between sightings. During the extra time, cover both the last sighting and its projected path."""
     if len(track) == 1:
         return [track[0][1:]]
-    for a, b in zip(track, track[1:]):
-        if a[0] <= t <= b[0]:
-            return [_between(a, b, t)]
-    seen, near = (track[0], track[1]) if t < track[0][0] else (track[-1], track[-2])
+    if 0 < index < len(track):
+        return [_between(track[index - 1], track[index], t)]
+    seen, near = (track[0], track[1]) if index == 0 else (track[-1], track[-2])
     x, y = _between(seen, near, t)[:2]
     return [seen[1:], (x, y, *seen[3:])]
 
