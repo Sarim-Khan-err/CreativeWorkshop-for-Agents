@@ -116,7 +116,7 @@ def _dataset():
 
 
 def convert_name(inp, s, out_dir):
-    with open(inp, encoding="utf-8") as f:
+    with open(inp, encoding="utf-8-sig") as f:
         payload = json.load(f)
     if isinstance(payload, str):
         raw = payload

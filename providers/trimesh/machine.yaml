@@ -26,7 +26,7 @@ bindings:
   - 3d.mesh.repair@1
   - 3d.mesh.transform@1
 
-version: 0.2.1
+version: 0.2.2
 status: experimental
 license: Apache-2.0
 maintainers: []

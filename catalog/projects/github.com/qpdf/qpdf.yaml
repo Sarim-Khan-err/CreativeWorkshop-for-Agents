@@ -17,6 +17,7 @@ activity:
   archived: false
 status: integrated
 selected_for:
+- document.pdf.decrypt
 - document.pdf.flatten
 - document.pdf.repair
 could_add:

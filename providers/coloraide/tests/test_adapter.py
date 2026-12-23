@@ -157,6 +157,13 @@ class Adapter(unittest.TestCase):
         self.assertEqual(ref["props"]["ratio"], report["ratio"])
         self.assertTrue(ref["props"]["aa_normal"])
 
+    def test_json_with_a_byte_order_mark_is_read(self):
+        path = os.path.join(self.dir, "marked.json")
+        with open(path, "w", encoding="utf-8-sig") as f:
+            json.dump({"foreground": "#000000", "background": "#ffffff"}, f)
+        ref = self.output("color.accessibility.contrast@1", {}, path, "colors", "report")
+        self.assertEqual(self.read(ref)["ratio"], 21)
+
     def test_contrast_flags_failed_thresholds(self):
         path = self.write("pair.json", {"foreground": "#767676", "background": "#ffffff"})
         report = self.read(self.output("color.accessibility.contrast@1", {}, path, "colors", "report"))

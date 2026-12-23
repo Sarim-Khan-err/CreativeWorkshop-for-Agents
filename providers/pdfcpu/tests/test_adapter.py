@@ -38,7 +38,7 @@ class PdfcpuTests(unittest.TestCase):
     def test_describe(self):
         res = self.call({"method": "describe"})[0]["result"]
         self.assertEqual(res["provider"], "pdfcpu")
-        self.assertEqual(len(res["bindings"]), 11)
+        self.assertEqual(len(res["bindings"]), 10)
 
     def test_extract_and_delete_pages(self):
         ext = self.invoke("document.pdf.extract-pages@1", settings={"pages": "1"})["result"]["outputs"]["document"]
@@ -58,14 +58,31 @@ class PdfcpuTests(unittest.TestCase):
             res = self.invoke("document.pdf.extract-pages@1", settings={"pages": pages})
             self.assertIn("matches no page", res.get("error", {}).get("message", ""), pages)
 
-    def test_encrypt_then_decrypt_roundtrip(self):
+    def test_encrypt(self):
         enc = self.invoke("document.pdf.encrypt@1", settings={"user_password": "pw1", "owner_password": "pw2"})
-        enc_path = enc["result"]["outputs"]["document"]["path"]
         self.assertTrue(enc["result"]["outputs"]["document"]["props"]["encrypted"])
 
-        dec = self.invoke("document.pdf.decrypt@1", pdf_path=enc_path, settings={"password": "pw1"})
-        self.assertTrue(dec["result"]["outputs"]["document"]["props"]["was_encrypted"])
-        self.assertEqual(dec["result"]["outputs"]["document"]["props"]["pages"], 2)
+    def test_encryption_example_inside_a_comment_is_still_a_plain_pdf(self):
+        path = os.path.join(self.tmp, "example.pdf")
+        with open(SAMPLE_PDF, "rb") as f:
+            data = f.read().replace(b"startxref", b"% A PDF can contain /Encrypt << ... >>\nstartxref")
+        with open(path, "wb") as out:
+            out.write(data)
+        res = self.invoke("document.pdf.rotate@1", pdf_path=path, settings={"degrees": 90})
+        self.assertEqual(res["result"]["outputs"]["document"]["props"]["pages"], 2)
+
+    def test_a_lock_in_the_trailer_is_not_mistaken_for_a_plain_pdf(self):
+        locked = os.path.join(self.tmp, "locked.pdf")
+        with open(SAMPLE_PDF, "rb") as f:
+            head, trailer, tail = f.read().rpartition(b"trailer")
+        lock = b"/Encrypt<</Filter/Standard/V 1/R 2/P -4/O<" + b"00" * 32 + b">/U<" + b"00" * 32 + b">>>"
+        with open(locked, "wb") as f:
+            f.write(head + trailer + tail.replace(b"<<", b"<<" + lock, 1))
+        for cap in ("rotate", "extract-pages", "merge", "watermark", "encrypt"):
+            res = self.invoke(f"document.pdf.{cap}@1", pdf_path=locked)
+            self.assertIn("document.pdf.decrypt", res.get("error", {}).get("message", ""), cap)
+        res = self.invoke("document.pdf.merge@1", settings={"extra_pdfs": locked})
+        self.assertIn("document.pdf.decrypt", res.get("error", {}).get("message", ""))
 
     def test_rotate_watermark_page_numbers_and_read_form(self):
         for cap, s in (
@@ -99,6 +116,11 @@ class PdfcpuTests(unittest.TestCase):
         out = self.invoke("document.pdf.rotate@1", settings={"pages": "2,5"})["result"]["outputs"]["document"]
         self.assertEqual(out["props"]["pages"], 2)
         self.assertEqual(os.listdir(os.path.dirname(out["path"])).count("selection.pdf"), 0)
+
+    def test_extract_images_outside_document_fails(self):
+        res = self.invoke("document.extract.images@1", settings={"pages": "9"})
+        self.assertIn("matches no page", res["error"]["message"])
+        self.assertIn("result", self.invoke("document.extract.images@1", settings={"pages": "1"}))
 
     def test_read_form_does_not_hide_pdf_errors(self):
         malformed = os.path.join(self.tmp, "broken.pdf")

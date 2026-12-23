@@ -42,6 +42,16 @@ class ColorNamesTests(unittest.TestCase):
         self.assertLess(data["delta_e"], 1.0)
         self.assertTrue(len(data["name"]) > 0)
 
+    def test_json_with_a_byte_order_mark_is_read(self):
+        inp = os.path.join(self.tmp, "marked.json")
+        with open(inp, "w", encoding="utf-8-sig") as f:
+            json.dump({"color": "#ff0000"}, f)
+        res = self.call({"method": "invoke", "params": {
+            "capability": "color.convert.name@1", "settings": {},
+            "inputs": {"color": {"path": inp, "format": "json"}}, "output_dir": self.tmp,
+        }})[0]
+        self.assertIn("result", res)
+
     def test_perceptual_match_outside_nearest_rgb_colors(self):
         self.assertEqual(self.lookup("#2988ba")["closest_hex"], "#0087bd")
 

@@ -4,13 +4,55 @@ import math
 import os
 import sys
 
+import numpy as np
 import trimesh
 
 PROVIDER = "trimesh"
 
 
+def _triangle_colors(mesh):
+    """Use the PLY reader's triangulation order, including interleaved triangles and polygons."""
+    painted = mesh.visual.face_colors
+    if len(painted) == len(mesh.faces):
+        return painted
+
+    # The PLY reader retains the original polygons, but the colours still index those
+    # polygons after triangulation. Feed the same triangulator the face ID at every corner.
+    data = mesh.metadata.get("_ply_raw", {}).get("face", {}).get("data", {})
+    fields = data.dtype.names if isinstance(data, np.ndarray) else data
+    for key in ("vertex_indices", "vertex_index"):
+        if fields and key in fields:
+            polygons = data[key]
+            if "f1" in (polygons.dtype.names or ()):
+                polygons = polygons["f1"]  # binary PLY list records store (count, indices)
+            if len(polygons) != len(painted):
+                break
+            if polygons.ndim == 2 and polygons.shape[1] == 4 and len(mesh.faces) == 2 * len(painted):
+                return np.tile(painted, (2, 1))
+            labels = [[i] * len(polygon) for i, polygon in enumerate(polygons)]
+            triangles = trimesh.geometry.triangulate_quads(labels)
+            if len(triangles) == len(mesh.faces):
+                return painted[triangles[:, 0]]
+            break
+    raise ValueError("cannot match face colours to triangles. Triangulate the painted mesh before exporting")
+
+
+def _color_corners(mesh):
+    """Average incident triangle colours at each vertex without requiring SciPy."""
+    faces, painted = mesh.faces, _triangle_colors(mesh)
+    corners = faces.ravel()
+    colors = np.zeros((len(mesh.vertices), 4))
+    np.add.at(colors, corners, np.repeat(painted, 3, axis=0))
+    colors /= np.maximum(np.bincount(corners, minlength=len(colors)), 1)[:, None]
+    mesh.visual = trimesh.visual.ColorVisuals(mesh, vertex_colors=np.rint(colors).astype(np.uint8))
+
+
 def _load_mesh(path):
-    loaded = trimesh.load(path, force="mesh")
+    scene = trimesh.load_scene(path)
+    for part in scene.geometry.values():
+        if isinstance(part, trimesh.Trimesh) and part.visual.kind == "face":
+            _color_corners(part)
+    loaded = scene.to_mesh()
     if isinstance(loaded, trimesh.Scene):
         geoms = list(loaded.geometry.values())
         if not geoms:

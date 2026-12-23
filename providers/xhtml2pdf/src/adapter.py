@@ -4,12 +4,55 @@ import json
 import logging
 import os
 import sys
+import tempfile
+import threading
+import unicodedata
 
-from xhtml2pdf import pisa
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfgen import textobject
+from xhtml2pdf import pisa, xhtml2pdf_reportlab
 
 logging.getLogger("xhtml2pdf").setLevel(logging.ERROR)
 
 PROVIDER = "xhtml2pdf"
+
+
+# xhtml2pdf selects its printed-page canvas internally. Limit the override to one build.
+_RENDER_LOCK = threading.RLock()
+_MARKED_CANVAS = xhtml2pdf_reportlab.MarkedCanvas
+
+
+def _checked_canvas(missing):
+    """Collect unsupported characters only from text drawn on this document's canvas."""
+    class CheckedText(textobject.PDFTextObject):
+        def _formatText(self, text):
+            if isinstance(text, bytes):
+                text = text.decode("utf-8")
+            font = pdfmetrics.getFont(self._fontname)
+            if not getattr(font, "shapable", False):  # shaped text carries a position for every character
+                # Do not require a visible glyph for zero-width formatting or emoji presentation.
+                text = "".join(" " if unicodedata.category(c) == "Zs" else c for c in text
+                               if unicodedata.category(c) != "Cf" and not "\ufe00" <= c <= "\ufe0f")
+            if font._dynamicFont:
+                missing.update(c for c in text if not font.face.charToGlyph.get(ord(c))
+                               and unicodedata.category(c) not in ("Cc", "Cf"))
+            elif not font._multiByte:
+                for c in set(text) - {"\u25a0"}:
+                    (used, code), = pdfmetrics.unicode2T1(c, [font] + font.substitutionFonts)
+                    if used is font._notdefFont and code == font._notdefChar:
+                        missing.add(c)
+            return super()._formatText(text)
+
+    class CheckedCanvas(_MARKED_CANVAS):
+        def beginText(self, x=0, y=0, direction=None):
+            return CheckedText(self, x, y, direction=direction)
+
+    return CheckedCanvas
+
+
+def _require_drawn(missing):
+    if missing:
+        raise ValueError(f"the PDF fonts cannot draw these characters: {''.join(sorted(missing))!r}. Remove them, or embed a font that has them with @font-face and a data:font/ttf URL")
 
 
 def html_to_pdf(inp, s, out_dir):
@@ -20,10 +63,20 @@ def html_to_pdf(inp, s, out_dir):
     except LookupError:  # would otherwise be reported as an unimplemented capability
         raise ValueError(f"unknown encoding {enc!r}, use a name such as utf-8, utf-16 or latin-1") from None
     out = os.path.join(out_dir, "document.pdf")
-    with open(out, "wb") as dst:
-        status = pisa.CreatePDF(html_text, dest=dst, encoding=enc)
-    if status.err:
-        raise RuntimeError(f"HTML to PDF rendering reported {status.err} error(s)")
+    missing = set()
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        staged = os.path.join(tmp, "document.pdf")
+        with open(staged, "wb") as dst, _RENDER_LOCK:
+            original = xhtml2pdf_reportlab.MarkedCanvas
+            try:
+                xhtml2pdf_reportlab.MarkedCanvas = _checked_canvas(missing)
+                status = pisa.CreatePDF(html_text, dest=dst, encoding=enc)
+            finally:
+                xhtml2pdf_reportlab.MarkedCanvas = original
+        if status.err:
+            raise RuntimeError(f"HTML to PDF rendering reported {status.err} error(s)")
+        _require_drawn(missing)
+        os.replace(staged, out)
     return {"document": {"path": out, "format": "pdf",
                          "props": {"format": "pdf", "bytes": os.path.getsize(out)}}}
 

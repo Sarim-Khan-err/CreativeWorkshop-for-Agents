@@ -18,7 +18,6 @@ activity:
 status: integrated
 selected_for:
 - document.extract.images
-- document.pdf.decrypt
 - document.pdf.delete-pages
 - document.pdf.encrypt
 - document.pdf.extract-pages

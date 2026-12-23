@@ -1,6 +1,7 @@
 """Provider tests for qpdf adapter."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,39 @@ class QpdfTests(unittest.TestCase):
             "inputs": {"document": {"path": SAMPLE_PDF, "format": "pdf"}}, "output_dir": self.tmp,
         }})[0]["result"]["outputs"]["document"]
         self.assertEqual(flt["props"]["pages"], 2)
+
+    def decrypt(self, path, password):
+        return self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.decrypt@1", "settings": {"password": password},
+            "inputs": {"document": {"path": path, "format": "pdf"}}, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+        }})[0]
+
+    def test_decrypt_opens_every_kind_of_lock(self):
+        with pikepdf.open(SAMPLE_PDF) as pdf:
+            text = pdf.pages[0].Contents.read_bytes()
+            for level in (2, 3, 4, 6):
+                locked = os.path.join(self.tmp, f"locked{level}.pdf")
+                pdf.save(locked, encryption=pikepdf.Encryption(user="us\u00e9r", owner="owner", R=level, aes=level >= 4,
+                                                               metadata=level >= 4))
+                # the same lock written straight into the trailer, as MuPDF does
+                with open(locked, "rb") as f:
+                    data = f.read()
+                ref = re.search(rb"/Encrypt (\d+) 0 R", data)
+                lock = re.search(rb"\n" + ref[1] + rb" 0 obj\s*(<<.*?>>)\s*endobj", data, re.S)[1]
+                inline = os.path.join(self.tmp, f"inline{level}.pdf")
+                with open(inline, "wb") as f:
+                    f.write(data[:ref.start()] + b"/Encrypt " + lock + data[ref.end():])
+                for path in (locked, inline):
+                    for password in ("us\u00e9r", "owner"):
+                        out = self.decrypt(path, password)["result"]["outputs"]["document"]
+                        self.assertTrue(out["props"]["was_encrypted"])
+                        self.assertEqual(out["props"]["pages"], 2)
+                        with pikepdf.open(out["path"]) as opened:
+                            self.assertFalse(opened.is_encrypted)
+                            self.assertEqual(opened.pages[0].Contents.read_bytes(), text)
+                    self.assertIn("password", self.decrypt(path, "wrong")["error"]["message"])
+        plain = self.decrypt(SAMPLE_PDF, "secret")["result"]["outputs"]["document"]
+        self.assertFalse(plain["props"]["was_encrypted"])
 
     def test_flatten_keeps_values_without_appearance(self):
         source = os.path.join(self.tmp, "form.pdf")

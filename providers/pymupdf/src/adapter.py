@@ -37,7 +37,7 @@ def _drop(first, delete, match):
 def _clear_value(doc, xref):
     """Empty a form field's value, including on parent fields that outlive the deleted widget."""
     while xref:
-        for key in ("V", "DV", "RV"):
+        for key in ("V", "DV", "RV", "Opt", "TU"):
             if doc.xref_get_key(xref, key)[0] != "null":
                 doc.xref_set_key(xref, key, "null")
         kind, value = doc.xref_get_key(xref, "Parent")
@@ -89,6 +89,12 @@ def _drop_links(pdf, page, mentions):
     return dropped
 
 
+def _find(page, term):
+    """Where the page says a term, also outside the visible area."""
+    text = page.get_textpage(clip=fitz.INFINITE_RECT(), flags=fitz.TEXTFLAGS_SEARCH & ~fitz.TEXT_MEDIABOX_CLIP)
+    return page.search_for(term, textpage=text)
+
+
 def _has_attachments(doc):
     owners = [doc.pdf_catalog()] + [doc.page_xref(i) for i in range(len(doc))]
     return (doc.embfile_count() > 0
@@ -128,10 +134,12 @@ def pdf_redact(inp, s, out_dir):
             raise ValueError("this PDF has files attached, which cannot be searched for the terms; "
                              "remove the attachments and try again")
         pdf = mupdf.pdf_document_from_fz_document(doc.this)
+        for layer in range(mupdf.pdf_count_layers(pdf)):
+            mupdf.pdf_enable_layer(pdf, layer, 1)   # hidden layers are not searched; the file keeps its own setting
         for idx, page in enumerate(doc, start=1):
             changed = boxed = False
             for term in terms:
-                for hit in page.search_for(term):
+                for hit in _find(page, term):
                     page.add_redact_annot(hit, fill=fill)
                     redactions += 1
                     changed = True
@@ -148,7 +156,7 @@ def pdf_redact(inp, s, out_dir):
             redactions += _drop(page.first_annot, page.delete_annot, lambda a: (
                 mentions(*a.info.values()) or (boxed and rect.intersects(a.rect))))
             doomed = {w.xref for w in page.widgets()
-                      if mentions(w.field_value) or (boxed and rect.intersects(w.rect))}
+                      if mentions(w.field_value, w.field_label, w.choice_values) or (boxed and rect.intersects(w.rect))}
             for xref in doomed:
                 _clear_value(doc, xref)
             redactions += _drop(page.first_widget, page.delete_widget, lambda w: w.xref in doomed)
