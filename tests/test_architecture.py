@@ -132,6 +132,20 @@ class Pyramid(unittest.TestCase):
         pipeline.compile(pipeline.load("3d.format.convert", {"format": "off"}))
         self.assertEqual(self.s["registry"].type_for_file("cube.off"), "Mesh")
 
+    def test_a_lottie_animation_is_told_apart_from_other_json(self):
+        registry = self.s["registry"]
+        fixtures = os.path.join(ROOT, "conformance", "fixtures")
+        self.assertEqual(registry.type_for_file(os.path.join(fixtures, "animation", "sample.json")), "Animation")
+        self.assertEqual(registry.type_for_file(os.path.join(fixtures, "data", "sample.json")), "Data")
+        self.assertEqual(registry.type_for_file("a-result-to-be-written.json"), "Data")
+        self.assertEqual(registry.type_for_file("hero.lottie"), "Animation")
+        with tempfile.TemporaryDirectory() as tmp:
+            for text in ("", "[1, 2]", "{broken"):
+                path = os.path.join(tmp, "odd.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.assertEqual(registry.type_for_file(path), "Data")
+
     def test_nested_recipes_flatten_into_one_plan(self):
         steps = self.s["pipeline"].compile(self.s["pipeline"].load(os.path.join(ROOT, "recipes/image/social/retro-avatar.yaml")))
         self.assertEqual(len(steps), 6)

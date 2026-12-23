@@ -10,6 +10,7 @@ Reads three kinds of files and nothing else:
 """
 import difflib
 import glob
+import json
 import math
 import os
 import re
@@ -79,6 +80,11 @@ class Registry:
 
     def type_for_file(self, path):
         ext = os.path.splitext(path)[1].lstrip(".").lower()
+        if ext == "json":
+            keys = _json_keys(path)
+            for name, spec in self.types.items():
+                if "json_keys" in spec and keys.issuperset(spec["json_keys"]):
+                    return name
         for name, spec in self.types.items():
             if ext in spec.get("extensions", []):
                 return name
@@ -352,6 +358,16 @@ def _primary(ports):
             return name, port["type"]
     name = next(iter(ports))
     return name, ports[name]["type"]
+
+
+def _json_keys(path):
+    """The top-level keys of a JSON file: none if it holds something else, cannot be read, or is yet to be written."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            content = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    return set(content) if isinstance(content, dict) else set()
 
 
 def _load(path):

@@ -19,6 +19,7 @@ FIXTURES = {
     "Image": os.path.join(ROOT, "conformance", "fixtures", "image", "landscape.png"),
     "LayeredImage": os.path.join(ROOT, "conformance", "fixtures", "layered", "character.psd"),
     "Rig": os.path.join(ROOT, "conformance", "fixtures", "rig", "character.rig"),
+    "Animation": os.path.join(ROOT, "conformance", "fixtures", "animation", "sample.json"),
     "Text": os.path.join(ROOT, "conformance", "fixtures", "text", "sample.txt"),
     "Vector": os.path.join(ROOT, "conformance", "fixtures", "vector", "mark.svg"),
     "Video": os.path.join(ROOT, "conformance", "fixtures", "video", "clip.mp4"),
