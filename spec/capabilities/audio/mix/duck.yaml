@@ -1,0 +1,14 @@
+capability: audio.mix.duck
+version: 1.0.0
+summary: Put music under a voice and lower it automatically while the voice is speaking.
+inputs:
+  audio: { type: Audio, primary: true }
+  music: { type: Audio }
+outputs:
+  audio: { type: Audio, primary: true }
+settings:
+  reduction:    { type: number, minimum: 1.0, maximum: 30.0, default: 12.0, description: "how much quieter the music gets while the voice speaks, in decibels" }
+  music_volume: { type: number, minimum: 0.0, maximum: 2.0, default: 1.0, description: "volume multiplier for the music when nobody speaks" }
+  fade_back:    { type: number, minimum: 0.1, maximum: 5.0, default: 1.0, description: "about how many seconds the music takes to come back after the voice stops" }
+  length:       { type: string, enum: [longest, voice], default: longest, description: "end with whichever track is longer, or as soon as the voice track ends" }
+deterministic: true

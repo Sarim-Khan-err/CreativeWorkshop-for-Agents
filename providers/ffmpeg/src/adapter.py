@@ -104,7 +104,7 @@ def _probe(path):
                           encoding="utf-8", errors="replace")
     text = proc.stderr or ""
     info = {"duration": 0.0, "width": 0, "height": 0, "sample_rate": 44100, "has_video": False, "has_audio": False,
-            "fps": 0.0, "video_codec": None, "pixels": None, "audio_codec": None, "channels": 0, "hdr": False,
+            "fps": 0.0, "tick_rate": 0.0, "video_codec": None, "pixels": None, "audio_codec": None, "channels": 0, "hdr": False,
             "alpha": False}
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
     if m:
@@ -121,6 +121,8 @@ def _probe(path):
         fps = re.search(r"([\d.]+)(k?) fps", line) or re.search(r"([\d.]+)(k?) tbr", line)
         info["pixels"] = pixels.group(1) if pixels else None
         info["fps"] = float(fps.group(1)) * (1000 if fps.group(2) else 1) if fps else 0.0
+        ticks = re.search(r"([\d.]+)(k?) tbr", line)       # the rate frames are timed at, even when most were skipped
+        info["tick_rate"] = float(ticks.group(1)) * (1000 if ticks.group(2) else 1) if ticks else 0.0
         info["hdr"] = bool(re.search(r"arib-std-b67|smpte2084", line))
         info["alpha"] = bool(re.search(r"alpha_mode\s*:\s*1", text[vm.start():]))
         turned = re.search(r"rotation of (-?[\d.]+)", text[vm.start():])
@@ -1155,7 +1157,8 @@ def video_transition_crossfade(inp, s, out_dir):
     first = streams[0]
     w = max(2, (first["width"] or 320) // 2 * 2)
     h = max(2, (first["height"] or 240) // 2 * 2)
-    fps = first["fps"] if 1 <= first["fps"] <= 120 else 30     # browser recordings claim 1000
+    # a mostly still screen recording averages a few frames a second; its tick rate keeps the next clip smooth
+    fps = next((f for f in (first["tick_rate"], first["fps"]) if 1 <= f <= 120), 30)     # browser recordings claim 1000
     overlap = max(1, round(float(s.get("duration", 1.0)) * fps))        # everything below counts in frames
     lengths = [round(info["duration"] * fps) for info in streams]
     for idx, length in enumerate(lengths):
@@ -1626,6 +1629,41 @@ def audio_mix_tracks(inp, s, out_dir):
     return {"audio": _audio_out(out, "wav")}
 
 
+def audio_mix_duck(inp, s, out_dir, music):
+    voice_info, music_info = _probe(inp), _probe(music)
+    if not voice_info["has_audio"] or not music_info["has_audio"]:
+        raise Stop("audio.no-sound", "both tracks need sound", "choose a voice and music file with audio")
+    rate, common = _common_sound([voice_info, music_info])
+    stereo = max(voice_info["channels"], music_info["channels"]) == 2
+
+    def even_out(info):
+        # Preserve speaker positions. When mixing mono and stereo, keep the mono level unchanged.
+        if stereo and info["channels"] == 1:
+            return f"aresample={rate},aformat=sample_fmts=fltp,pan=stereo|c0=c0|c1=c0"
+        return f"{common},aformat=sample_fmts=fltp"
+
+    # Loudness ignores the pauses, so a quiet recording ducks the music as much as a loud one.
+    found = re.findall(r"I:\s*(-?[\d.]+) LUFS", _run(["-i", inp, "-map", "0:a:0", "-af", "apad=pad_dur=0.5,ebur128",
+                                                      "-f", "null", "-"]))
+    loudness = float(found[-1]) if found else -70.0
+    gain = -14 - loudness if loudness > -69 else 0      # -70 means silence
+    # The key is the voice with its pauses cut to silence and its words made very loud. Under it the
+    # compressor takes nearly everything away, and `mix` puts back exactly the part that should stay.
+    key = (f"aformat=channel_layouts=mono,volume={gain:.2f}dB,"
+           "agate=threshold=0.025:ratio=9000:range=0:attack=5:release=50,volume=26dB,alimiter=limit=1:level=0,apad")
+    keep = 10 ** (-float(s.get("reduction", 12.0)) / 20)
+    # measured: from this key level the music is fully back after about 3.6 times the release
+    release = float(s.get("fade_back", 1.0)) * 280
+    ends = "first" if s.get("length", "longest") == "voice" else "longest"
+    graph = (f"[0:a:0]{even_out(voice_info)},asplit[voice][words];[words]{key}[key];"
+             f"[1:a:0]{even_out(music_info)},volume={float(s.get('music_volume', 1.0)):.4f}[bed];"
+             f"[bed][key]sidechaincompress=threshold=0.001:ratio=20:attack=20:release={release:.1f}:mix={1 - keep:.5f}[under];"
+             f"[voice][under]amix=inputs=2:duration={ends}:normalize=0,alimiter=limit=0.98:level=0:latency=1[aout]")
+    out = os.path.join(out_dir, "ducked.wav")
+    _run(["-i", inp, "-i", music, "-filter_complex", graph, "-map", "[aout]", "-c:a", "pcm_s16le", out])
+    return {"audio": _audio_out(out, "wav")}
+
+
 HANDLERS = {
     "audio.analyze.loudness": ("audio", audio_analyze_loudness),
     "audio.analyze.silence": ("audio", audio_analyze_silence),
@@ -1649,6 +1687,7 @@ HANDLERS = {
     "audio.master.eq": ("audio", audio_master_eq),
     "audio.master.limit": ("audio", audio_master_limit),
     "audio.master.normalize": ("audio", audio_master_normalize),
+    "audio.mix.duck": ("audio", audio_mix_duck),
     "audio.mix.tracks": ("audio", audio_mix_tracks),
     "audio.mix.volume": ("audio", audio_mix_volume),
     "audio.restore.declick": ("audio", audio_restore_declick),

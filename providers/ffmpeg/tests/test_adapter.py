@@ -2,7 +2,10 @@
 
     .cw/envs/ffmpeg/bin/python -I providers/ffmpeg/tests/test_adapter.py
 """
+import array
+import cmath
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -129,7 +132,7 @@ class FFmpegAdapterTests(unittest.TestCase):
     def test_describe_reports_bindings(self):
         res = self.call({"method": "describe"})[0]["result"]
         self.assertEqual(res["provider"], "ffmpeg")
-        self.assertEqual(len(res["bindings"]), 62)
+        self.assertEqual(len(res["bindings"]), 63)
         self.assertIn("video.analyze.detect-scenes@1", res["bindings"])
 
     def test_frames_in_different_formats_all_reach_the_video(self):
@@ -437,6 +440,16 @@ class FFmpegAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(video["props"]["duration"], 5.2, delta=0.05)
         for seconds, color in ((1, (255, 0, 0)), (2.5, (0, 255, 0)), (4, (0, 0, 255))):
             self.assertColor(self.transition_pixel(video["path"], seconds), color)
+
+    def test_video_crossfade_stays_smooth_after_a_mostly_still_recording(self):
+        clips = [os.path.join(self.tmp, name) for name in ("screen.mp4", "moving.mp4")]
+        kept = ["-vf", "select='lt(n,30)+not(mod(n,20))'", "-fps_mode", "vfr"]      # 60 fps with most frames unwritten
+        for clip, look in zip(clips, (kept, [])):
+            subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=60:duration=2",
+                            *look, "-pix_fmt", "yuv420p", clip], check=True, capture_output=True)
+        path = self.join(*clips, duration=0.5)["path"]
+        about = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True).stderr
+        self.assertRegex(about, r"\b60 fps")
 
     def test_video_crossfade_transitions_move_the_way_they_say(self):
         red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
@@ -813,6 +826,120 @@ class FFmpegAdapterTests(unittest.TestCase):
                 ])
                 self.assertEqual(set(samples[:3900]), {128})
                 self.assertGreater(max(samples[4100:5900]), 150)
+
+    def sound(self, name, source, seconds, rate=16000):
+        path = os.path.join(self.tmp, name)
+        if not os.path.isfile(path):
+            subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"aevalsrc='{source}':s={rate}:d={seconds}",
+                            "-c:a", "pcm_s16le", path], check=True, capture_output=True)
+        return path
+
+    def duck(self, voice, music, **settings):
+        """A 300 Hz voice over 1000 Hz music, so each can be measured on its own in the mix."""
+        res = self.call({"method": "invoke", "params": {
+            "capability": "audio.mix.duck@1", "settings": settings, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {"audio": {"path": voice, "format": "wav"}, "music": {"path": music, "format": "wav"}}}})[0]
+        self.assertNotIn("error", res)
+        with wave.open(res["result"]["outputs"]["audio"]["path"]) as f:
+            samples = array.array("h", f.readframes(f.getnframes()))
+            return [samples[c::f.getnchannels()] for c in range(f.getnchannels())], f.getframerate()
+
+    def level(self, mix, frequency, start, end, channel=0):
+        """Decibels of one frequency between two times."""
+        samples, rate = mix[0][channel], mix[1]
+        part = samples[int(start * rate):int(end * rate)]
+        turn = 2j * math.pi * frequency / rate
+        found = abs(sum(v * cmath.exp(-turn * n) for n, v in enumerate(part))) * 2 / len(part) / 32768
+        return 20 * math.log10(max(found, 1e-6))
+
+    VOICE = "0.3*sin(2*PI*300*t)*between(t,1,2)"
+    MUSIC = "0.2*sin(2*PI*1000*t)"          # -14 dB
+
+    def test_duck_needs_sound_in_both_tracks(self):
+        silent = os.path.join(self.tmp, "duck-empty.wav")
+        with open(silent, "wb") as f:
+            f.write(b"")
+        for audio, music in ((silent, self.audio), (self.audio, silent)):
+            with self.subTest(audio=audio):
+                response = self.run_with("audio.mix.duck@1", {"audio": audio, "music": music})
+                self.assertIn("both tracks", response["error"]["message"])
+                self.assertIn("audio", response["error"]["data"]["fix"])
+
+    def test_duck_keeps_the_rear_music_channel_under_a_mono_voice(self):
+        voice = self.sound("duck-voice.wav", self.VOICE, 3)
+        quad = os.path.join(self.tmp, "duck-quad.wav")
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i",
+                        "aevalsrc=0|0|0|0.2*sin(2*PI*1000*t):s=44100:d=4:c=quad", quad],
+                       check=True, capture_output=True)
+        mix = self.duck(voice, quad)
+        self.assertEqual(len(mix[0]), 4)
+        self.assertEqual(mix[1], 44100)
+        self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9, 3), -14, delta=1)
+        self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9, 3), -26, delta=1)
+        self.assertLess(self.level(mix, 1000, 0.5, 0.9, 0), -70)
+
+    def test_duck_lowers_the_music_by_the_asked_amount_only_under_the_voice(self):
+        voice, music = self.sound("duck-voice.wav", self.VOICE, 3), self.sound("duck-music.wav", self.MUSIC, 4)
+        for reduction in (6, 12, 24):
+            with self.subTest(reduction=reduction):
+                mix = self.duck(voice, music, reduction=reduction)
+                self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9), -14, delta=0.5)
+                self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9), -14 - reduction, delta=1)
+                self.assertAlmostEqual(self.level(mix, 1000, 3.2, 3.8), -14, delta=0.5)
+                self.assertAlmostEqual(self.level(mix, 300, 1.3, 1.9), -10.5, delta=0.5)
+
+    def test_duck_works_the_same_for_a_quiet_recording(self):
+        voice = self.sound("duck-quiet.wav", f"0.02*{self.VOICE}", 3)
+        mix = self.duck(voice, self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9), -26, delta=1)
+
+    def test_duck_ignores_background_noise_between_words(self):
+        voice = self.sound("duck-noisy.wav", f"{self.VOICE}+0.006*sin(2*PI*200*t)", 3)
+        mix = self.duck(voice, self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9), -14, delta=0.5)
+
+    def test_duck_leaves_the_music_alone_when_nobody_speaks(self):
+        mix = self.duck(self.sound("duck-silence.wav", "0", 3), self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9), -14, delta=0.5)
+
+    def test_duck_brings_the_music_back_at_the_asked_pace(self):
+        voice, music = self.sound("duck-voice.wav", self.VOICE, 3), self.sound("duck-long.wav", self.MUSIC, 6)
+        for seconds in (0.5, 2):
+            with self.subTest(fade_back=seconds):
+                mix = self.duck(voice, music, fade_back=seconds)
+                early, late = 2 + seconds * 0.3, 2 + seconds * 1.3
+                self.assertLess(self.level(mix, 1000, early, early + 0.05), -17)
+                self.assertGreater(self.level(mix, 1000, late, late + 0.05), -15)
+
+    def test_duck_stays_down_in_a_short_pause_between_sentences(self):
+        voice = self.sound("duck-pause.wav", "0.3*sin(2*PI*300*t)*(between(t,0.5,1.5)+between(t,2,3))", 3)
+        mix = self.duck(voice, self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertLess(self.level(mix, 1000, 1.9, 2), -22)
+
+    def test_duck_length_and_music_volume(self):
+        voice, music = self.sound("duck-voice.wav", self.VOICE, 3), self.sound("duck-music.wav", self.MUSIC, 4)
+        short = self.sound("duck-short.wav", self.MUSIC, 0.5)
+        for track, length, seconds in ((music, "longest", 4), (music, "voice", 3), (short, "longest", 3), (short, "voice", 3)):
+            with self.subTest(length=length, seconds=seconds):
+                samples, rate = self.duck(voice, track, length=length, music_volume=0.5)
+                self.assertAlmostEqual(len(samples[0]) / rate, seconds, delta=0.01)
+                self.assertAlmostEqual(self.level((samples, rate), 1000, 0.1, 0.4), -20, delta=0.5)
+
+    def test_duck_keeps_stereo_music_and_its_sample_rate_under_a_mono_voice(self):
+        music = self.sound("duck-stereo.wav", f"{self.MUSIC}|0", 4, rate=44100)
+        mix = self.duck(self.sound("duck-voice.wav", self.VOICE, 3), music)
+        self.assertEqual((len(mix[0]), mix[1]), (2, 44100))
+        self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9, channel=0), -14, delta=0.5)
+        self.assertLess(self.level(mix, 1000, 0.5, 0.9, channel=1), -60)
+        for channel in (0, 1):
+            self.assertAlmostEqual(self.level(mix, 300, 1.3, 1.9, channel), -10.5, delta=0.5)
+
+    def test_duck_does_not_clip_loud_tracks(self):
+        voice = self.sound("duck-loud-voice.wav", "0.95*sin(2*PI*300*t)", 2)
+        music = self.sound("duck-loud-music.wav", "0.95*sin(2*PI*1000*t)", 2)
+        samples = self.duck(voice, music, reduction=1)[0][0]
+        clipped = sum(abs(a) >= 32767 and a == b == c for a, b, c in zip(samples, samples[1:], samples[2:]))
+        self.assertEqual(clipped, 0)
 
     def test_ogg_from_low_sample_rate_audio(self):
         for cap, port, path in (("audio.format.convert@1", "audio", self.audio),

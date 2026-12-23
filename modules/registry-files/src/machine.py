@@ -10,15 +10,46 @@ Reads three kinds of files and nothing else:
 """
 import difflib
 import glob
+import math
 import os
+import re
 
 import yaml
+
+# Words that carry no meaning in a request.
+FILLER = set("a an the and or of to in on for with from into onto by at as is are it its this that these those my your "
+             "our their me i we you can could would should will want need please help how do does what which some any "
+             "all just make makes making get let use using so then than more most way thing something up".split())
+
+# Words that say which kind of file, not what to do with it. Alone they list everything for that kind.
+KINDS = set("image photo picture video movie footage clip audio sound pdf document svg vector font mesh 3d model "
+            "file".split())
+
+# Everyday words -> the words contracts use. Phrases first.
+MEANS = {
+    "black and white": "grayscale", "cut out": "background remove", "remove bg": "background remove",
+    "remove noise": "denoise", "speed up": "speed", "slow down": "speed", "file size": "compress shrink", "color blind": "simulate cvd",
+    "smaller": "resize compress shrink", "shrink": "compress", "reduce": "compress", "bigger": "scale resize",
+    "vertical": "reframe vertical", "portrait": "reframe vertical", "caption": "subtitle", "subs": "subtitle",
+    "photo": "image", "picture": "image", "movie": "video", "footage": "video", "clip": "video", "sound": "audio",
+    "song": "audio music", "bpm": "tempo", "jpg": "jpeg", "tif": "tiff", "word": "docx", "excel": "xlsx",
+    "spreadsheet": "xlsx office", "powerpoint": "pptx office", "slides": "pptx", "cutout": "background remove",
+    "unlock": "decrypt", "password": "encrypt decrypt", "protect": "encrypt", "combine": "merge concat",
+    "join": "merge concat", "gps": "metadata", "exif": "metadata", "scan": "ocr", "noise": "denoise",
+    "noisy": "denoise", "hiss": "denoise", "clean": "denoise clean", "louder": "normalize loudness volume",
+    "loud": "loudness normalize", "shaky": "stabilize", "shake": "stabilize", "shorten": "trim", "mirror": "flip",
+    "minify": "optimize", "collage": "grid", "colour": "color", "stl": "mesh", "obj": "mesh", "glb": "mesh",
+    "fix": "repair", "straighten": "perspective rotate", "logo": "logo vector", "thumbnail": "thumbnail poster",
+}
+WEIGHTS = {"name": 2.4, "kind": 1.8, "formats": 0.8, "summary": 1.0}
+KEEP = 0.4                                      # results scoring under 40% of the best one are left out
 
 
 class Registry:
     def __init__(self, spec_dir, providers_dir, recipes_dir):
         self.types = _load(os.path.join(spec_dir, "media-types", "types.yaml"))["types"]
         self._blocks = {}
+        self._words = None                      # the search index, built by the first search
         self.problems = []
         for path in sorted(glob.glob(os.path.join(spec_dir, "capabilities", "**", "*.yaml"), recursive=True)):
             self._add_capability(_load(path))
@@ -70,30 +101,51 @@ class Registry:
         return None, unique or fitting[:8]
 
     def search(self, text="", input_type=None, output_type=None):
-        aliases = {"jpg": "jpeg", "tif": "tiff"}
-        terms = text.lower().replace(".", " ").split()
-        if len(terms) == 4 and terms[0] == "convert" and terms[2] in ("to", "into"):
-            terms = terms[1:]
-        words = [aliases.get(w, w) for w in terms if w not in ("a", "an", "the", "to", "into", "from")]
-        source = terms[0] if len(terms) == 3 and terms[1] in ("to", "into") else None
+        """Blocks for a request in everyday words, best first. No words: everything the types allow."""
+        fits = [b for b in self.blocks() if _fits(b, input_type, output_type)]
+        if not text.strip():
+            return fits
+        exact = self.block(text.strip().lower())
+        if exact:
+            return [exact] if exact in fits else []
+        wanted = _request(text)
+        index = self._index()
+        scores, on_topic = {}, set()
+        for words, is_kind in wanted:
+            for block_id, score in index.score(words).items():
+                scores.setdefault(block_id, []).append(score)
+                if not is_kind:
+                    on_topic.add(block_id)
+        only_kinds = all(is_kind for _, is_kind in wanted)
+        said = {term for words, _ in wanted for term in words}
+        kinds = {term for words, is_kind in wanted if is_kind for term in words}
+        source, target = _conversion(text)
         found = []
-        for b in self.blocks():
-            incoming = _primary(b["inputs"])[1]
-            if input_type and incoming not in (input_type, "Any"):
+        for b in fits:
+            takes = _primary(b["inputs"])[1]
+            extensions = self.types.get(takes, {}).get("extensions", [])
+            makes = _formats(b) | set(_words(b["summary"]))     # some make one fixed format: "into a crisp PNG"
+            made = self.types.get(_primary(b["outputs"])[1], {}).get("extensions", [])
+            converts = source in extensions and target in made and target in makes
+            hits = scores.get(b["id"], [])
+            if not converts and not (only_kinds and hits) and b["id"] not in on_topic:
                 continue
-            result = _primary(b["outputs"])[1]
-            if output_type and result != output_type and not (result == "Any" and input_type == output_type):
-                continue
-            haystack = f"{b['id']} {b['summary']}".lower()
-            formats = {aliases.get(f, f) for f in b["settings"].get("format", {}).get("enum", [])}
-            score = sum(w in haystack or w in formats for w in words)
-            if score or not terms:
-                accepts = source in self.types.get(incoming, {}).get("extensions", [])
-                target = bool(words) and words[-1] in formats
-                converts = target and "convert" in b["id"].split(".")
-                found.append((-score, not accepts, not converts, not (accepts and target),
-                              b["level"] if accepts else 0, b["id"], b))
-        return [b for *_, b in sorted(found)]
+            score = sum(hits) * (0.4 + 0.6 * len(hits) / len(wanted))
+            if len(hits) == len(wanted) and said.issuperset(_terms(b["id"].split(".")[-1])):
+                score *= 1.4                    # "crop image" names image.geometry.crop outright
+            if kinds and (takes == "Any" or kinds.intersection([*_terms(takes), *extensions])):
+                score *= 1.2                    # "caption my video" starts from a video, not from a subtitle file
+            # a named conversion (png to jpg) goes to the blocks that take and make those formats, plainest first
+            plain = (0, "convert" not in b["id"].split("."), b["level"]) if converts else (1,)
+            found.append((plain, -score, b["level"], b["id"], b))
+        found.sort(key=lambda f: f[:4])
+        best = min((f[1] for f in found), default=0)
+        return [f[-1] for f in found if only_kinds or f[0][0] == 0 or f[1] <= best * KEEP]
+
+    def _index(self):
+        if self._words is None:
+            self._words = _Index(self.blocks())
+        return self._words
 
     # ------------------------------------------------------------ loading
 
@@ -199,6 +251,98 @@ def _well_formed(r):
     return (all(part and isinstance(part, dict) for part in (inputs, outputs, steps))
             and all(isinstance(o, dict) and "type" in o for o in outputs.values())
             and all(isinstance(s, dict) and "use" in s for s in steps.values()))
+
+
+class _Index:
+    """BM25 over each block's name, kind, formats and summary; a rare word says more than a common one."""
+
+    def __init__(self, blocks):
+        self.docs = {b["id"]: {
+            "name": _terms(b["id"]),
+            "kind": _terms(" ".join([_primary(b["inputs"])[1], _primary(b["outputs"])[1]])),
+            "formats": _terms(" ".join(_formats(b))), "summary": _terms(b["summary"])} for b in blocks}
+        self.mean = {f: sum(len(d[f]) for d in self.docs.values()) / max(len(self.docs), 1) or 1 for f in WEIGHTS}
+        self.seen_in = {}
+        for block_id, doc in self.docs.items():
+            for term in {t for terms in doc.values() for t in terms}:
+                self.seen_in.setdefault(term, set()).add(block_id)
+
+    def score(self, words):
+        """Each block's score for one word of the request; what the word can also mean counts a little less."""
+        weights = {}
+        for n, word in enumerate(words):
+            for term, closeness in self._close(word):
+                weights[term] = max(weights.get(term, 0), closeness * (0.7 if n else 1))
+        scores = {}
+        for term, weight in weights.items():
+            blocks = self.seen_in[term]
+            rarity = math.log(1 + (len(self.docs) - len(blocks) + 0.5) / (len(blocks) + 0.5))
+            for block_id in blocks:
+                value = 0
+                for field, boost in WEIGHTS.items():
+                    terms = self.docs[block_id][field]
+                    count = terms.count(term)
+                    value += boost * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * len(terms) / self.mean[field]))
+                scores.setdefault(block_id, []).append(value * rarity * weight)
+        return {block_id: max(values) + 0.5 * (sum(values) - max(values)) for block_id, values in scores.items()}
+
+    def _close(self, word):
+        """Index terms a word stands for: itself, a longer or shorter form, or, failing that, a likely typo."""
+        found = [(t, 1 if t == word else 0.75) for t in self.seen_in
+                 if t == word or len(word) >= 4 and t.startswith(word) or len(t) >= 5 and word.startswith(t)]
+        if found or len(word) < 5:
+            return found
+        return [(t, 0.55) for t in difflib.get_close_matches(word, self.seen_in, n=3, cutoff=0.8) if t[0] == word[0]]
+
+
+def _request(text):
+    """[(terms, is_kind)] for each word that means something, its everyday meanings after it."""
+    text = f" {' '.join(_words(text.lower()))} "
+    groups = []
+    for phrase in (p for p in MEANS if " " in p):
+        if f" {phrase} " in text:
+            groups.append((_terms(MEANS[phrase]), False))
+            text = text.replace(f" {phrase} ", " ")
+    means = {_stem(word): meaning for word, meaning in MEANS.items()}
+    kinds = {_stem(word) for word in KINDS}
+    for word in text.split():
+        if word not in FILLER:
+            stem = _stem(word)
+            groups.append(([stem] + [t for t in _terms(means.get(stem, "")) if t != stem], stem in kinds))
+    return groups
+
+
+def _conversion(text):
+    """("png", "jpeg") for "PNG to JPG" and "convert PNG into JPG", else nothing."""
+    match = re.fullmatch(r"(?:convert )?(\w+) (?:to|into) (\w+)", text.strip().lower())
+    return (match[1], {"jpg": "jpeg", "tif": "tiff"}.get(match[2], match[2])) if match else (None, None)
+
+
+def _formats(b):
+    return {{"jpg": "jpeg", "tif": "tiff"}.get(f, f) for f in map(str, b["settings"].get("format", {}).get("enum", []))}
+
+
+def _fits(b, input_type, output_type):
+    takes, makes = _primary(b["inputs"])[1], _primary(b["outputs"])[1]
+    return ((not input_type or takes in (input_type, "Any"))
+            and (not output_type or makes == output_type or (makes == "Any" and input_type == output_type)))
+
+
+def _words(text):
+    return re.findall(r"[a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", text).lower())
+
+
+def _terms(text):
+    return [_stem(w) for w in _words(text)]
+
+
+def _stem(word):
+    if len(word) <= 3 or any(c.isdigit() for c in word):
+        return word
+    for suffix in ("ings", "ing", "ion", "ers", "er", "ed", "es", "e", "ly"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            return word[:-len(suffix)]
+    return word[:-1] if word.endswith("s") and not word.endswith("ss") else word
 
 
 def _primary(ports):

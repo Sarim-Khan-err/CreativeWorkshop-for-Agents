@@ -50,6 +50,7 @@ bindings:
   - audio.master.eq@1
   - audio.master.limit@1
   - audio.master.normalize@1
+  - audio.mix.duck@1
   - audio.mix.tracks@1
   - audio.mix.volume@1
   - audio.restore.declick@1
@@ -91,7 +92,7 @@ bindings:
   - video.transform.scale@1
   - video.transition.crossfade@1
 
-version: 0.5.0
+version: 0.6.0
 status: experimental
 license: Apache-2.0
 maintainers: []
