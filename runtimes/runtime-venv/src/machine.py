@@ -400,6 +400,21 @@ class Session:
                 pass
         self.process.wait(timeout=5)
 
+    def _reply(self):
+        """The provider's reply, or None if it stopped. Libraries sometimes print to the same stream: that goes to the log."""
+        for line in self.process.stdout:
+            start = max(line.find('{"jsonrpc"'), 0)     # a message without a line break ends where the reply starts
+            try:
+                reply = json.loads(line[start:])
+            except ValueError:
+                reply = None
+            found = isinstance(reply, dict) and ("result" in reply or "error" in reply)
+            self.log.write(line[:start] if found else line)
+            self.log.flush()
+            if found:
+                return reply
+        return None
+
     def call(self, method, params=None):
         self.next_id += 1
         timed_out = False
@@ -416,9 +431,9 @@ class Session:
             self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.next_id,
                                                  "method": method, "params": params or {}}) + "\n")
             self.process.stdin.flush()
-            line = self.process.stdout.readline()
+            response = self._reply()
         except (BrokenPipeError, OSError):
-            line = ""
+            response = None
         except KeyboardInterrupt:
             self._stop()
             raise
@@ -429,10 +444,9 @@ class Session:
         if timed_out:
             raise _error("runtime.timeout", f"provider {self.name} exceeded {self.timeout} seconds",
                          "increase CW_PROVIDER_TIMEOUT for longer jobs or set it to 0")
-        if not line:
+        if response is None:
             raise _error("runtime.crashed", f"provider {self.name} stopped unexpectedly",
                          f"see .cw/logs/{self.name}.log")
-        response = json.loads(line)
         if "error" in response:
             data = response["error"].get("data") or {}
             raise _error(data.get("code", "provider.failed"), data.get("message", response["error"]["message"]),

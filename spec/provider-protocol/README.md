@@ -2,6 +2,7 @@
 
 A provider is a **process**, in any language, speaking JSON-RPC 2.0 over stdio:
 one JSON object per line in, one JSON object per line out.
+Anything else a provider prints is not a reply: it goes to the provider's log.
 
 ## Methods
 
