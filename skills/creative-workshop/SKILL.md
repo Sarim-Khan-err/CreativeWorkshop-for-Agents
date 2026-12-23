@@ -5,7 +5,7 @@ description: Local offline creative and graphics toolbox for photo editing, AI b
 
 # CreativeWorkshop
 
-Give your AI agent every open-source graphics and creative engine locally, with zero cloud uploads and zero manual tool hunting.
+Give your AI agent 200+ local graphics and creative tools built on open-source engines, with zero cloud uploads and zero manual tool hunting.
 
 ## 1. Locate or Install CreativeWorkshop (One Folder)
 

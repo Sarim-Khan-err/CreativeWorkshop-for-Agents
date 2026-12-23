@@ -17,6 +17,9 @@ contract, plans, and runs. Every error comes back as `error@1` (`code`, `message
 
 ## Use it
 
+**Claude Desktop:** download `creative-workshop.mcpb` from the
+[latest release](https://github.com/imagine-art/CreativeWorkshop-for-Agents/releases/latest) and open it.
+
 Point any MCP client at `bin/cw-mcp` on macOS/Linux, or `bin\cw-mcp.cmd` on Windows (stdio). You need [uv](https://github.com/astral-sh/uv), as for `cw`.
 
 macOS / Linux:

@@ -1,0 +1,35 @@
+name: release
+
+# Push a tag such as v0.1.0 to publish that version: the notes come from CHANGELOG.md, and the
+# tag must match the version in interfaces/interface-mcp/machine.yaml.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Build the bundle and start it once
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r assembly/requirements.txt
+          .venv/bin/python -m unittest tests.test_bundle
+          .venv/bin/python tools/build_bundle.py dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          grep -q "\"version\": \"${TAG#v}\"" dist/server.json || { echo "::error::$TAG does not match the version in the bundle"; exit 1; }
+          awk -v tag="## ${TAG#v}" 'index($0, "## ") == 1 { on = ($0 == tag || index($0, tag " ") == 1); next } on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "::error::CHANGELOG.md has no notes for $TAG"; exit 1; }
+          gh release create "$TAG" dist/creative-workshop.mcpb dist/server.json --verify-tag --title "CreativeWorkshop ${TAG#v}" --notes-file notes.md
