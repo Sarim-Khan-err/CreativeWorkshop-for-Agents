@@ -60,6 +60,11 @@ class Search(unittest.TestCase):
             with self.subTest(query=query):
                 self.assertEqual(self.ids(query), [])
 
+    def test_a_small_typo_is_forgiven_but_another_word_is_not(self):
+        self.assertEqual(self.ids("reszie image")[0], "image.geometry.resize")
+        self.assertEqual(self.ids("backgroud remove")[0], "image.background.remove")
+        self.assertNotIn("video.transition.crossfade", self.ids("translate a video"))
+
     def test_unrelated_blocks_are_left_out(self):
         for query, most in (("resize image", 12), ("merge pdfs", 6), ("remove background", 6)):
             with self.subTest(query=query):

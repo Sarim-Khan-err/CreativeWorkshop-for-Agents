@@ -292,7 +292,8 @@ class _Index:
                  if t == word or len(word) >= 4 and t.startswith(word) or len(t) >= 5 and word.startswith(t)]
         if found or len(word) < 5:
             return found
-        return [(t, 0.55) for t in difflib.get_close_matches(word, self.seen_in, n=3, cutoff=0.8) if t[0] == word[0]]
+        alike = 0.8 if len(word) < 7 else 0.85      # long words share more by chance: translate, transition
+        return [(t, 0.55) for t in difflib.get_close_matches(word, self.seen_in, n=3, cutoff=alike) if t[0] == word[0]]
 
 
 def _request(text):
