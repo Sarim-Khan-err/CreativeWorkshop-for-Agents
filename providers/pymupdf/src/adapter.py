@@ -275,9 +275,234 @@ def layers_to_psd(inp, s, out_dir):
                         "props": {"converted": True, "width": size[0], "height": size[1], "layers": len(psd)}}}
 
 
+def _answers(path):
+    """Field names and values, from {"name": value} or from the file document.pdf.read-form writes."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except ValueError as exc:
+        raise ValueError(f"the data file is not valid JSON: {exc}") from exc
+    if isinstance(data, dict) and isinstance(data.get("forms"), list):
+        fields = [field for form in data["forms"] for group in form.values() if isinstance(group, list) for field in group]
+        data = {field["name"]: field.get("values", field.get("value")) for field in fields if field.get("name")}
+    if not isinstance(data, dict):
+        raise ValueError('the data file must map field names to values, such as {"full_name": "Jane Roe"}')
+    if not data:
+        raise ValueError("the data file has no values to fill in")
+    return data
+
+
+def _text_value(name, value):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"field {name!r} takes text or a number, got {json.dumps(value, ensure_ascii=False)}")
+    return str(value)
+
+
+def _choice_value(name, field, value):
+    """The chosen row numbers and the values to store; a choice may be named by its label or its stored value."""
+    values = value if isinstance(value, list) else [] if value == "" else [value]
+    values = [_text_value(name, v) for v in values]
+    options = [(o, o) if isinstance(o, str) else tuple(o) for o in field.choice_values or []]
+    if len(values) > 1 and not field.field_flags & fitz.PDF_CH_FIELD_IS_MULTI_SELECT:
+        raise ValueError(f"field {name!r} takes one choice, got {len(values)}")
+    rows = []
+    for v in values:
+        row = next((i for i, option in enumerate(options) if v in option), None)
+        if row is None:
+            if field.field_type == fitz.PDF_WIDGET_TYPE_COMBOBOX and field.field_flags & fitz.PDF_CH_FIELD_IS_EDIT:
+                return [], [v]
+            raise ValueError(f"field {name!r} has no choice {v!r}. Its choices are: {', '.join(o[1] for o in options)}")
+        rows.append(row)
+    rows.sort()
+    return rows, [options[row][0] for row in rows]
+
+
+def _plain(name):
+    """A state's name as people read it: a space is stored as #20."""
+    return re.sub("#([0-9a-fA-F]{2})", lambda m: chr(int(m[1], 16)), str(name))
+
+
+def _state(button):
+    """The name of a button's on state, which is Yes for a box that has no drawing yet."""
+    return _plain(button.on_state()) if (button.button_states() or {}).get("normal") else "Yes"
+
+
+def _button_value(name, fields, value):
+    """The state to switch on, or False for none."""
+    states = list(dict.fromkeys(_state(f) for f in fields))
+    if value is False or value == "" or value == "Off":
+        return False
+    if isinstance(value, str) and value in states:
+        return value
+    if fields[0].field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX and len(states) == 1:
+        if value is True:
+            return states[0]
+        raise ValueError(f"field {name!r} is a checkbox: use true or false, got {value!r}")
+    raise ValueError(f"field {name!r} has no choice {value!r}. Its choices are: {', '.join(map(str, states))}")
+
+
+def _owner(doc, field):
+    """The object that holds the field's value: boxes that share one name keep it on their parent."""
+    xref = field.xref
+    while doc.xref_get_key(xref, "T")[0] == "null" and doc.xref_get_key(xref, "Parent")[0] == "xref":
+        xref = int(doc.xref_get_key(xref, "Parent")[1].split()[0])
+    return xref
+
+
+def _switch(doc, field, on):
+    """Turn a button on or off. PyMuPDF stores the choice as text, but readers expect the name of a state."""
+    if doc.xref_get_key(field.xref, "AP/N")[0] == "null":    # no tick was ever drawn for this box
+        field.field_value = on
+        field.update()
+    pdf = fitz._as_pdf_document(doc)
+    button = mupdf.pdf_new_indirect(pdf, field.xref, 0)
+    owner = mupdf.pdf_new_indirect(pdf, _owner(doc, field), 0)
+    looks = mupdf.pdf_dict_getp(button, "AP/N")
+    names = [mupdf.pdf_dict_get_key(looks, i) for i in range(mupdf.pdf_dict_len(looks))]
+    state = next((n for n in names if mupdf.pdf_to_name(n) != "Off"), None) if on else None
+    state = state or mupdf.pdf_new_name("Off")
+    mupdf.pdf_dict_puts(button, "AS", state)
+    mupdf.pdf_dict_dels(button, "V")
+    mupdf.pdf_dict_puts(owner, "V", state)
+
+
+def _look(doc, field):
+    kind, value = doc.xref_get_key(field.xref, "AP/N")
+    return int(value.split()[0]) if kind == "xref" else 0
+
+
+def _by_fallback(doc, field):
+    """Whether MuPDF had to fetch another font for some letters, which it lays out in its own way."""
+    return b"\n1 0 0 -1 " in doc.xref_stream(_look(doc, field))
+
+
+def _keep_style(doc, field, flags, size):
+    """Leave the field as its author made it, so that it behaves the same when someone types in it."""
+    doc.xref_set_key(field.xref, "Ff", str(flags))
+    style = doc.xref_get_key(field.xref, "DA")[1]
+    doc.xref_set_key(field.xref, "DA", fitz.get_pdf_str(re.sub(r"\S+ Tf", f"{size:g} Tf", style)))
+
+
+def _draw_text(doc, field, value):
+    """With a fallback font MuPDF draws one line too low, or at size 0, but it lays out several lines well."""
+    field.field_value = value
+    field.update()
+    flags, size, height = field.field_flags, field.text_fontsize, field.rect.height
+    several, fallback = flags & fitz.PDF_TX_FIELD_IS_MULTILINE, _by_fallback(doc, field)
+    if value.encode("cp1252", "ignore").decode("cp1252") == value or (several and (size or not fallback)):
+        return
+    # letters reach about 0.9 of the size above the line they stand on and 0.45 below it
+    field.text_fontsize = size or 12 if several else max(4, min(size or 12, (height - 2.5) / 1.35))
+    if fallback:
+        field.field_flags = flags | fitz.PDF_TX_FIELD_IS_MULTILINE
+    field.update()
+    if fallback and not several:
+        while field.text_fontsize > 4 and len(set(re.findall(rb"1 0 0 -1 \S+ (\S+) Tm", doc.xref_stream(_look(doc, field))))) > 1:
+            field.text_fontsize *= 0.9
+            field.update()
+        # it was laid out from the top of the box, and one line belongs in the middle
+        up = (height - 1.35 * field.text_fontsize) / 2 - 2
+        look = _look(doc, field)
+        doc.update_stream(look, re.sub(rb"(\n1 0 0 -1 \S+) \S+ cm", lambda m: b"%s %.3f cm" % (m[1], height - up),
+                                       doc.xref_stream(look), count=1))
+    _keep_style(doc, field, flags, size)
+
+
+def _draw_list(doc, field, rows, values):
+    """MuPDF draws a list from its first row and marks nothing, so draw the part with the choice and mark it."""
+    choices, height, size, flags = field.choice_values, field.rect.height, field.text_fontsize, field.field_flags
+    options = doc.xref_get_key(field.xref, "Opt")
+    field.field_value = values[0] if values else ""
+    field.text_fontsize = size or 12
+    field.update()
+    step = field.text_fontsize * (1.2 if _by_fallback(doc, field) else 1.116)
+    first = max(0, rows[0] - max(1, int((height - 2) / step)) + 1) if rows else 0
+    field.choice_values = choices[first:]
+    field.update()
+    fallback = _by_fallback(doc, field)
+    step = field.text_fontsize * (1.2 if fallback else 1.116)
+    top = height - 2 - (0 if fallback else step * 0.25)
+    marks = b"".join(b"%.3f %.3f %.3f %.3f re f\n" % (1, top - step * (row - first + 1), field.rect.width - 2, step) for row in rows)
+    look = _look(doc, field)
+    doc.update_stream(look, doc.xref_stream(look).replace(b"\nW\nn\n", b"\nW\nn\nq .6 .757 .855 rg\n" + marks + b"Q\n", 1))
+    field.choice_values = choices
+    doc.xref_set_key(field.xref, "Opt", options[1])
+    _keep_style(doc, field, flags, size)
+    stored, owner = [fitz.get_pdf_str(v) for v in values], _owner(doc, field)
+    doc.xref_set_key(owner, "V", stored[0] if len(stored) == 1 else f"[{''.join(stored)}]" if stored else "null")
+    doc.xref_set_key(owner, "I", f"[{' '.join(map(str, rows))}]" if rows else "null")
+    doc.xref_set_key(owner, "TI", str(first))
+
+
+def pdf_fill_form(inp, s, out_dir, data):
+    answers = _answers(data)
+    with fitz.open(inp) as doc:
+        _require_unlocked(doc)
+        fields = {}
+        pages = list(doc)    # a field stops working once its page is let go
+        for page in pages:
+            for field in page.widgets():
+                if field.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
+                    if doc.xref_get_key(field.xref, "V")[0] != "null":
+                        raise ValueError("this PDF is signed, and filling it in would break the signature")
+                elif field.field_type != fitz.PDF_WIDGET_TYPE_BUTTON:
+                    fields.setdefault(field.field_name, []).append(field)
+        if not fields:
+            raise ValueError("this PDF has no form fields to fill in")
+        unknown = [name for name in answers if name not in fields]
+        if unknown:
+            raise ValueError(f"this form has no field named {', '.join(map(repr, unknown))}. "
+                             f"Its fields are: {', '.join(fields)}")
+        buttons = (fitz.PDF_WIDGET_TYPE_CHECKBOX, fitz.PDF_WIDGET_TYPE_RADIOBUTTON)
+        choices = (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX)
+        filled = 0
+        for name, value in answers.items():
+            group = fields[name]
+            field, rows = group[0], []
+            if field.field_type in buttons:
+                value = _button_value(name, group, value)
+                same = value == next((_state(f) for f in group if _plain(f.field_value) == _state(f)), False)
+            elif field.field_type in choices:
+                rows, value = _choice_value(name, field, value)
+                now = field.field_value
+                same = value == (now if isinstance(now, list) else [now] if now else [])
+            else:
+                value = _text_value(name, value)
+                same = value == (field.field_value or "")
+                if field.text_maxlen and len(value) > field.text_maxlen:
+                    raise ValueError(f"field {name!r} holds {field.text_maxlen} characters at most, got {len(value)}")
+            if field.field_flags & fitz.PDF_FIELD_IS_READ_ONLY:
+                if same:
+                    continue
+                raise ValueError(f"field {name!r} is read-only in this form")
+            # switch the old button off before the new one on: they share one stored value
+            for field in sorted(group, key=lambda f: f.field_type in buttons and _state(f) == value):
+                if field.field_type in buttons:
+                    _switch(doc, field, value is not False and _state(field) == value)
+                elif field.field_type == fitz.PDF_WIDGET_TYPE_LISTBOX:
+                    _draw_list(doc, field, rows, value)
+                elif field.field_type == fitz.PDF_WIDGET_TYPE_COMBOBOX:
+                    # the page shows the choice's label, which may differ from the value the form stores
+                    label = field.choice_values[rows[0]] if rows else value[0] if value else ""
+                    _draw_text(doc, field, label if isinstance(label, str) else label[1])
+                    doc.xref_set_key(_owner(doc, field), "V", fitz.get_pdf_str(value[0]) if value else "null")
+                else:
+                    _draw_text(doc, field, value)
+            filled += 1
+        if doc.xref_get_key(doc.pdf_catalog(), "AcroForm/XFA")[0] != "null":
+            # a second copy of the form that some readers prefer; it would still show the old values
+            doc.xref_set_key(doc.pdf_catalog(), "AcroForm/XFA", "null")
+        out = os.path.join(out_dir, "document.pdf")
+        doc.save(out, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
+        count = len(doc)
+    return {"document": {"path": out, "format": "pdf",
+                         "props": {"format": "pdf", "pages": count, "filled": filled, "bytes": os.path.getsize(out)}}}
+
+
 HANDLERS = {
     "image.layers.to-psd": layers_to_psd,
     "document.pdf.redact": pdf_redact,
+    "document.pdf.fill-form": pdf_fill_form,
     "document.pdf.compress": pdf_compress,
     "vector.convert.to-svg": vector_to_svg,
 }
@@ -289,7 +514,8 @@ def invoke(params):
         raise LookupError(cap)
     inputs = params["inputs"]
     return {"outputs": HANDLERS[cap]((inputs.get("document") or next(iter(inputs.values())))["path"],
-                                     params.get("settings") or {}, params["output_dir"])}
+                                     params.get("settings") or {}, params["output_dir"],
+                                     *([inputs["data"]["path"]] if "data" in inputs else []))}
 
 
 def describe(_params):
