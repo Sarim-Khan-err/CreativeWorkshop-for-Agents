@@ -275,18 +275,29 @@ def layers_to_psd(inp, s, out_dir):
                         "props": {"converted": True, "width": size[0], "height": size[1], "layers": len(psd)}}}
 
 
+def _unique_answers(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result and result[name] != value:
+            raise ValueError(f"field {name!r} has more than one answer")
+        result[name] = value
+    return result
+
+
 def _answers(path):
-    """Field names and values, from {"name": value} or from the file document.pdf.read-form writes."""
+    """Accept named answers or an edited export. An omitted answer leaves the field alone."""
     try:
         with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
-    except ValueError as exc:
+            data = json.load(f, object_pairs_hook=_unique_answers)
+    except json.JSONDecodeError as exc:
         raise ValueError(f"the data file is not valid JSON: {exc}") from exc
-    if isinstance(data, dict) and isinstance(data.get("forms"), list):
-        fields = [field for form in data["forms"] for group in form.values() if isinstance(group, list) for field in group]
-        data = {field["name"]: field.get("values", field.get("value")) for field in fields if field.get("name")}
     if not isinstance(data, dict):
         raise ValueError('the data file must map field names to values, such as {"full_name": "Jane Roe"}')
+    forms = data.get("forms")
+    if isinstance(forms, list) and (forms or "header" in data) and all(isinstance(form, dict) for form in forms):
+        fields = (field for form in forms for group in form.values() if isinstance(group, list) for field in group)
+        data = _unique_answers((field["name"], field.get("values", field.get("value"))) for field in fields
+                               if isinstance(field, dict) and field.get("name") and ("values" in field or "value" in field))
     if not data:
         raise ValueError("the data file has no values to fill in")
     return data
@@ -307,12 +318,16 @@ def _choice_value(name, field, value):
         raise ValueError(f"field {name!r} takes one choice, got {len(values)}")
     rows = []
     for v in values:
-        row = next((i for i, option in enumerate(options) if v in option), None)
+        matches = [i for i, option in enumerate(options) if v in option]
+        if len(matches) > 1:
+            raise ValueError(f"field {name!r} has more than one choice matching {v!r}")
+        row = matches[0] if matches else None
         if row is None:
             if field.field_type == fitz.PDF_WIDGET_TYPE_COMBOBOX and field.field_flags & fitz.PDF_CH_FIELD_IS_EDIT:
                 return [], [v]
             raise ValueError(f"field {name!r} has no choice {v!r}. Its choices are: {', '.join(o[1] for o in options)}")
-        rows.append(row)
+        if row not in rows:
+            rows.append(row)
     rows.sort()
     return rows, [options[row][0] for row in rows]
 
@@ -343,8 +358,11 @@ def _button_value(name, fields, value):
 
 def _owner(doc, field):
     """The object that holds the field's value: boxes that share one name keep it on their parent."""
-    xref = field.xref
+    xref, seen = field.xref, set()
     while doc.xref_get_key(xref, "T")[0] == "null" and doc.xref_get_key(xref, "Parent")[0] == "xref":
+        if xref in seen:
+            raise ValueError("the PDF form has a circular field reference")
+        seen.add(xref)
         xref = int(doc.xref_get_key(xref, "Parent")[1].split()[0])
     return xref
 
@@ -389,7 +407,22 @@ def _draw_text(doc, field, value):
     field.update()
     flags, size, height = field.field_flags, field.text_fontsize, field.rect.height
     several, fallback = flags & fitz.PDF_TX_FIELD_IS_MULTILINE, _by_fallback(doc, field)
-    if value.encode("cp1252", "ignore").decode("cp1252") == value or (several and (size or not fallback)):
+    if value.encode("cp1252", "ignore").decode("cp1252") == value:
+        if not several and value:
+            # Leave room for the inset on both sides. Restore the original style for subsequent typing.
+            try:
+                width = fitz.get_text_length(value, fontname=field.text_font or "Helv", fontsize=1)
+            except ValueError:  # a custom font has no built-in metrics
+                width = fitz.get_text_length(value, fontsize=1)
+            fit = min((field.rect.width - 4) / max(width, 1), (height - 2.5) / 1.35)
+            if fit < min(4, size or 4):
+                raise ValueError(f"the answer for {field.field_name!r} cannot fit. Use shorter text")
+            if size and fit < size:
+                field.text_fontsize = fit
+                field.update()
+                _keep_style(doc, field, flags, size)
+        return
+    if several and (size or not fallback):
         return
     # letters reach about 0.9 of the size above the line they stand on and 0.45 below it
     field.text_fontsize = size or 12 if several else max(4, min(size or 12, (height - 2.5) / 1.35))
@@ -397,8 +430,10 @@ def _draw_text(doc, field, value):
         field.field_flags = flags | fitz.PDF_TX_FIELD_IS_MULTILINE
     field.update()
     if fallback and not several:
-        while field.text_fontsize > 4 and len(set(re.findall(rb"1 0 0 -1 \S+ (\S+) Tm", doc.xref_stream(_look(doc, field))))) > 1:
-            field.text_fontsize *= 0.9
+        while len(set(re.findall(rb"1 0 0 -1 \S+ (\S+) Tm", doc.xref_stream(_look(doc, field))))) > 1:
+            if field.text_fontsize <= 4:
+                raise ValueError(f"the answer for {field.field_name!r} cannot fit. Use shorter text")
+            field.text_fontsize = max(4, field.text_fontsize * 0.9)
             field.update()
         # it was laid out from the top of the box, and one line belongs in the middle
         up = (height - 1.35 * field.text_fontsize) / 2 - 2
@@ -434,10 +469,39 @@ def _draw_list(doc, field, rows, values):
     doc.xref_set_key(owner, "TI", str(first))
 
 
+def _check_form(doc):
+    """Refuse a rewrite if it would invalidate a signature or split two representations of a form."""
+    catalog = doc.pdf_catalog()
+    if doc.xref_get_key(catalog, "AcroForm/XFA")[0] != "null":
+        raise ValueError("this form has XFA data. Use a PDF with only AcroForm fields to preserve the other answers")
+    if doc.xref_get_key(catalog, "Perms/DocMDP")[0] != "null":
+        raise ValueError("this PDF is signed, and filling it in would break the signature")
+    pdf = mupdf.pdf_document_from_fz_document(doc.this)
+    fields = mupdf.pdf_dict_getp(mupdf.pdf_load_object(pdf, catalog), "AcroForm/Fields")
+    # A signature can be on a parent or have no page annotation at all.
+    pending, seen = [(fields, "")], set()
+    while pending:
+        group, inherited = pending.pop()
+        for i in range(mupdf.pdf_array_len(group)):
+            field = mupdf.pdf_array_get(group, i)
+            xref = mupdf.pdf_to_num(field)
+            if xref:
+                if xref in seen:
+                    raise ValueError("the PDF form has repeated or circular field references")
+                seen.add(xref)
+            kind = mupdf.pdf_to_name(mupdf.pdf_dict_gets(field, "FT")) or inherited
+            if kind == "Sig" and mupdf.pdf_dict_gets(field, "V").m_internal:
+                raise ValueError("this PDF is signed, and filling it in would break the signature")
+            kids = mupdf.pdf_dict_gets(field, "Kids")
+            if kids.m_internal:
+                pending.append((kids, kind))
+
+
 def pdf_fill_form(inp, s, out_dir, data):
     answers = _answers(data)
     with fitz.open(inp) as doc:
         _require_unlocked(doc)
+        _check_form(doc)
         fields = {}
         pages = list(doc)    # a field stops working once its page is let go
         for page in pages:
@@ -459,19 +523,25 @@ def pdf_fill_form(inp, s, out_dir, data):
         for name, value in answers.items():
             group = fields[name]
             field, rows = group[0], []
+            if any(f.field_type != field.field_type for f in group):
+                raise ValueError(f"field {name!r} has copies of different types")
             if field.field_type in buttons:
                 value = _button_value(name, group, value)
-                same = value == next((_state(f) for f in group if _plain(f.field_value) == _state(f)), False)
+                same = all((_plain(f.field_value) == _state(f)) == (value == _state(f)) for f in group)
             elif field.field_type in choices:
                 rows, value = _choice_value(name, field, value)
-                now = field.field_value
-                same = value == (now if isinstance(now, list) else [now] if now else [])
+                for other in group[1:]:
+                    if other.choice_values != field.choice_values or _choice_value(name, other, value) != (rows, value):
+                        raise ValueError(f"field {name!r} has copies with different choices")
+                current = [f.field_value for f in group]
+                same = all(value == (v if isinstance(v, list) else [v] if v else []) for v in current)
             else:
                 value = _text_value(name, value)
-                same = value == (field.field_value or "")
-                if field.text_maxlen and len(value) > field.text_maxlen:
-                    raise ValueError(f"field {name!r} holds {field.text_maxlen} characters at most, got {len(value)}")
-            if field.field_flags & fitz.PDF_FIELD_IS_READ_ONLY:
+                same = all(value == (f.field_value or "") for f in group)
+                for copy in group:
+                    if copy.text_maxlen and len(value) > copy.text_maxlen:
+                        raise ValueError(f"field {name!r} holds {copy.text_maxlen} characters at most, got {len(value)}")
+            if any(f.field_flags & fitz.PDF_FIELD_IS_READ_ONLY for f in group):
                 if same:
                     continue
                 raise ValueError(f"field {name!r} is read-only in this form")
@@ -489,11 +559,8 @@ def pdf_fill_form(inp, s, out_dir, data):
                 else:
                     _draw_text(doc, field, value)
             filled += 1
-        if doc.xref_get_key(doc.pdf_catalog(), "AcroForm/XFA")[0] != "null":
-            # a second copy of the form that some readers prefer; it would still show the old values
-            doc.xref_set_key(doc.pdf_catalog(), "AcroForm/XFA", "null")
         out = os.path.join(out_dir, "document.pdf")
-        doc.save(out, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
+        doc.save(out, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP, no_new_id=True)
         count = len(doc)
     return {"document": {"path": out, "format": "pdf",
                          "props": {"format": "pdf", "pages": count, "filled": filled, "bytes": os.path.getsize(out)}}}

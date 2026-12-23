@@ -482,13 +482,73 @@ class FillFormTests(AdapterTestCase):
                 self.assertEqual([tuple(c) for c in several.choice_values], [("PK", "Pakistan"), ("JP", "Japan"), ("PE", "Peru")])
         self.assertIn("one choice", self.fill({"country": ["PK", "JP"]}, path)["error"]["message"])
 
-    def test_fill_drops_the_second_copy_of_the_form(self):
+    def test_fill_refuses_hybrid_forms_without_discarding_other_answers(self):
         path = self.form()
         with fitz.open(path) as doc:
-            doc.xref_set_key(doc.pdf_catalog(), "AcroForm/XFA", "(old values)")
+            xml = doc.get_new_xref()
+            doc.update_object(xml, "<<>>")
+            doc.update_stream(xml, b"<data><other>not an AcroForm field</other></data>")
+            doc.xref_set_key(doc.pdf_catalog(), "AcroForm/XFA", f"[(datasets) {xml} 0 R]")
             doc.saveIncr()
-        with fitz.open(self.filled({"name": "Ali"}, path)["path"]) as doc:
-            self.assertEqual(doc.xref_get_key(doc.pdf_catalog(), "AcroForm/XFA")[0], "null")
+        self.assertIn("XFA", self.fill({"name": "Ali"}, path)["error"]["message"])
+        with fitz.open(path) as doc:
+            self.assertIn(b"not an AcroForm field", doc.xref_stream(xml))
+
+    def test_fill_checks_every_copy_before_updating(self):
+        for key, value, reason in (("Ff", "1", "read-only"), ("MaxLen", "2", "characters")):
+            with self.subTest(key=key):
+                path = self.form(f"{key}.pdf")
+                with fitz.open(path) as doc:
+                    fields = list(doc[0].widgets())
+                    doc.xref_set_key(fields[1].xref, "T", "(name)")
+                    doc.xref_set_key(fields[1].xref, key, value)
+                    doc.saveIncr()
+                self.assertIn(reason, self.fill({"name": "Jane"}, path)["error"]["message"])
+
+    def test_fill_checks_the_field_tree_and_document_permissions(self):
+        for location in ("parent", "hidden", "document", "empty"):
+            with self.subTest(location=location):
+                path = self.form(location + ".pdf")
+                with fitz.open(path) as doc:
+                    catalog = doc.pdf_catalog()
+                    field, widget, signature = (doc.get_new_xref() for _ in range(3))
+                    doc.update_object(signature, "<</Type/Sig/Contents<00>/ByteRange[0 1 2 3]>>")
+                    doc.update_object(widget, f"<</Type/Annot/Subtype/Widget/Parent {field} 0 R/Rect[30 30 80 80]>>")
+                    doc.update_object(field, "<</FT/Sig/T(approval)>>")
+                    if location == "document":
+                        doc.xref_set_key(catalog, "Perms", f"<</DocMDP {signature} 0 R>>")
+                    else:
+                        fields = doc.xref_get_key(catalog, "AcroForm/Fields")[1]
+                        doc.xref_set_key(catalog, "AcroForm/Fields", fields[:-1] + f" {field} 0 R]")
+                        if location != "empty":
+                            doc.xref_set_key(field, "V", f"{signature} 0 R")
+                        if location == "parent":
+                            doc.xref_set_key(field, "Kids", f"[{widget} 0 R]")
+                            page = doc[0].xref
+                            refs = doc.xref_get_key(page, "Annots")[1]
+                            doc.xref_set_key(page, "Annots", refs[:-1] + f" {widget} 0 R]")
+                    doc.saveIncr()
+                if location == "empty":
+                    self.assertEqual(self.stored(self.filled({"name": "Jane"}, path)["path"])["name"], "Jane")
+                else:
+                    self.assertIn("signed", self.fill({"name": "Jane"}, path)["error"]["message"])
+
+    def test_fill_skips_missing_values_and_rejects_conflicting_answers(self):
+        form = {"textfield": [{"name": "name", "value": "Jane"}, {"name": "auto"}]}
+        result = self.filled({"forms": [form]})
+        self.assertEqual(result["props"]["filled"], 1)
+        self.assertEqual(self.stored(result["path"])["name"], "Jane")
+        form["textfield"].append({"name": "name", "value": "John"})
+        self.assertIn("more than one", self.fill({"forms": [form]})["error"]["message"])
+        self.assertIn("more than one", self.fill('{"name":"Jane","name":"John"}')["error"]["message"])
+
+    def test_fill_shrinks_long_latin_answers_without_changing_the_field_style(self):
+        text = "Long but readable name with forty letters here"
+        out = self.filled({"name": text})["path"]
+        self.assertEqual(self.seen(out, "name"), text)
+        with fitz.open(out) as doc:
+            self.assertEqual(next(doc[0].widgets()).text_fontsize, 12)
+        self.assertIn("fit", self.fill({"name": "W" * 200})["error"]["message"])
 
     def test_fill_accepts_an_edited_read_form_result(self):
         fields = {"forms": [{
