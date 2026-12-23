@@ -26,6 +26,8 @@ FIRST = {
     "compress pdf": ("document.pdf.compress", "document.pdf.web-ready"),
     "turn a video into a GIF": ("video.format.to-animation", "video.social.clip-to-gif"),
     "extract text from PDF": "document.extract.text",
+    "what codec is this video": "media.probe.info",
+    "show media info": "media.probe.info",
     "trim video": "video.timeline.trim",
     "remove noise from audio": "audio.restore.denoise",
     "transcribe audio": "audio.transcribe.subtitles",
