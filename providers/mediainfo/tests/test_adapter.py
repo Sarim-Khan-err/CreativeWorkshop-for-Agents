@@ -58,6 +58,16 @@ class InfoTests(unittest.TestCase):
             f.write(data)
         return path
 
+    def test_bad_requests_do_not_end_the_session_or_reuse_a_previous_id(self):
+        requests = ['{"jsonrpc":"2.0","id":1,"method":"describe"}', "{", "[]",
+                    '{"jsonrpc":"2.0","id":2,"method":[]}', '{"jsonrpc":"2.0","id":3,"method":"describe"}']
+        done = subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER],
+                              input="\n".join(requests) + "\n", capture_output=True, text=True, check=True)
+        replies = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, None, None, 2, 3])
+        self.assertEqual([r["error"]["code"] for r in replies[1:4]], [-32700, -32600, -32600])
+        self.assertEqual(replies[-1]["result"]["bindings"], ["media.probe.info@1"])
+
     def test_a_video_with_sound(self):
         info, props = self.probe(CLIP)
         self.assertEqual(info, {

@@ -165,30 +165,38 @@ def describe(_params):
 METHODS = {"describe": describe, "invoke": invoke}
 
 
-def _error(request_id, code, message, fix):
+def _error(request_id, code, message, fix, rpc_code=-32000):
     return {"jsonrpc": "2.0", "id": request_id,
-            "error": {"code": -32000, "message": message, "data": {"code": code, "message": message, "fix": fix}}}
+            "error": {"code": rpc_code, "message": message, "data": {"code": code, "message": message, "fix": fix}}}
+
+
+def _reply(line):
+    try:
+        request = json.loads(line)
+    except (ValueError, RecursionError):
+        return _error(None, "protocol.parse-error", "invalid JSON", "send one JSON object per line", -32700)
+    request_id = request.get("id") if isinstance(request, dict) else None
+    if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+        return _error(request_id, "protocol.invalid-request", "missing or invalid method",
+                      "send a JSON object with a method name", -32600)
+    method = METHODS.get(request["method"])
+    if method is None:
+        return _error(request_id, "protocol.unknown-method", f"unknown method {request['method']!r}",
+                      "use describe or invoke", -32601)
+    try:
+        return {"jsonrpc": "2.0", "id": request_id, "result": method(request.get("params") or {})}
+    except Stop as exc:
+        return _error(request_id, exc.code, str(exc), exc.fix)
+    except Exception as exc:
+        return _error(request_id, "provider.failed", f"{type(exc).__name__}: {exc}",
+                      "check that the input is a media file")
 
 
 def main():
     for line in sys.stdin:
         if not line.strip():
             continue
-        request = json.loads(line)
-        request_id = request.get("id")
-        method = METHODS.get(request.get("method"))
-        try:
-            if method is None:
-                reply = _error(request_id, "protocol.unknown-method", f"unknown method {request.get('method')!r}",
-                               "use describe or invoke")
-            else:
-                reply = {"jsonrpc": "2.0", "id": request_id, "result": method(request.get("params") or {})}
-        except Stop as exc:
-            reply = _error(request_id, exc.code, str(exc), exc.fix)
-        except Exception as exc:
-            reply = _error(request_id, "provider.failed", f"{type(exc).__name__}: {exc}",
-                           "check that the input is a media file")
-        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.write(json.dumps(_reply(line)) + "\n")
         sys.stdout.flush()
 
 
