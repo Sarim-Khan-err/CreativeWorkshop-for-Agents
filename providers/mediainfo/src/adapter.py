@@ -1,5 +1,6 @@
 """MediaInfo provider: speaks provider-protocol@1 and reports the technical facts of a media file."""
 import json
+import math
 import os
 import sys
 
@@ -44,18 +45,35 @@ def _report(path):
                        "download or copy it again")
         raise Stop("media.not-media", "this is not a video, audio or image file that can be read",
                    "find out what it is with media.probe.file-type")
+    size = os.path.getsize(path)
     return {
         "kind": "video" if video else "audio" if of_kind["Audio"] else "image",
         "container": general.format,
-        "size_bytes": os.path.getsize(path),
+        "size_bytes": size,
         "duration_sec": _seconds(general.duration),
         "bit_rate": _whole(general.overall_bit_rate),
-        "incomplete": general.istruncated == "Yes",
+        "incomplete": _incomplete(path, size, general),
         "video": [_video(track) for track in video],
         "audio": [_audio(track) for track in of_kind["Audio"]],
         "subtitles": [_subtitle(track) for track in of_kind["Text"]],
         "images": [_image(track) for track in images],
     }
+
+
+def _incomplete(path, size, general):
+    """A missing truncation flag alone cannot prove that all the data arrived."""
+    flagged = _yes(general.istruncated)
+    if flagged is not None:
+        return flagged
+    if general.format in ("WebP", "Wave", "AVI"):
+        with open(path, "rb") as f:
+            header = f.read(12)
+        if header.startswith(b"RIFF") and len(header) == 12:
+            return int.from_bytes(header[4:8], "little") + 8 > size
+    # MediaInfo checks the declared box lengths in MPEG-4 containers.
+    if general.format in ("MP4", "MPEG-4", "QuickTime"):
+        return False
+    return None
 
 
 def _is_cover(track):
@@ -67,8 +85,8 @@ def _video(track):
     return {
         "codec": _codec(track),
         "profile": track.format_profile,
-        "width": track.width,               # as seen: a sideways video is already turned
-        "height": track.height,
+        "width": _whole(track.width),               # as seen: a sideways video is already turned
+        "height": _whole(track.height),
         "rotation": _rotation(track),
         "pixel_aspect_ratio": _number(track.pixel_aspect_ratio),
         "display_aspect_ratio": _number(track.display_aspect_ratio),
@@ -80,7 +98,7 @@ def _video(track):
         "color_primaries": track.color_primaries,
         "hdr": _hdr(track),
         "hdr_metadata": track.hdr_format,
-        "interlaced": None if track.scan_type is None else track.scan_type != "Progressive",
+        "interlaced": {"Interlaced": True, "Progressive": False}.get(track.scan_type),
         "bit_rate": _whole(track.bit_rate),
         "duration_sec": _seconds(track.duration),       # sound and picture can differ in length
     }
@@ -108,7 +126,7 @@ def _subtitle(track):
 
 def _image(track):
     bits = None if track.format == "Raw" else _whole(track.bit_depth)       # a BMP counts them for all its colors together
-    return {"codec": _codec(track), "width": track.width, "height": track.height, "rotation": _rotation(track),
+    return {"codec": _codec(track), "width": _whole(track.width), "height": _whole(track.height), "rotation": _rotation(track),
             "frames": _whole(track.frame_count), "bit_depth": bits, "color": track.color_space}
 
 
@@ -126,26 +144,31 @@ def _hdr(track):
 
 def _rotation(track):
     """Clockwise degrees a player turns the stored picture."""
-    return round(float(track.rotation or 0)) % 360
+    value = _whole(track.rotation)
+    return None if value is None else value % 360
 
 
 def _number(value):
-    return None if value is None else round(float(value), 3)
+    """Take the full version first when a compatible core is listed, e.g. 8 / 6."""
+    try:
+        number = float(str(value).split(" / ", 1)[0])
+    except ValueError:
+        return None
+    return round(number, 3) if math.isfinite(number) else None
 
 
 def _whole(value):
-    """A whole number. Sound with a simpler core inside is stated as "8 / 6": the full version comes first."""
-    first = str(value).split(" / ")[0]
-    return None if first in ("None", "Unknown") else round(float(first))
+    number = _number(value)
+    return None if number is None else round(number)
 
 
 def _yes(value):
-    """None when the file does not say."""
-    return None if value is None else value == "Yes"
+    return {"Yes": True, "No": False}.get(value)
 
 
 def _seconds(milliseconds):
-    return None if milliseconds is None else round(float(milliseconds) / 1000, 3)
+    value = _number(milliseconds)
+    return None if value is None else round(value / 1000, 3)
 
 
 HANDLERS = {"media.probe.info": probe_info}
@@ -159,7 +182,8 @@ def invoke(params):
 
 
 def describe(_params):
-    return {"provider": PROVIDER, "bindings": [f"{name}@1" for name in HANDLERS]}
+    return {"provider": PROVIDER, "upstream_version": MediaInfo.get_library_version(),
+            "bindings": [f"{name}@1" for name in HANDLERS]}
 
 
 METHODS = {"describe": describe, "invoke": invoke}

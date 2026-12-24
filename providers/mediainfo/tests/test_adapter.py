@@ -67,6 +67,7 @@ class InfoTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in replies], [1, None, None, 2, 3])
         self.assertEqual([r["error"]["code"] for r in replies[1:4]], [-32700, -32600, -32600])
         self.assertEqual(replies[-1]["result"]["bindings"], ["media.probe.info@1"])
+        self.assertRegex(replies[-1]["result"]["upstream_version"], r"^\d+\.\d+")
 
     def test_a_video_with_sound(self):
         info, props = self.probe(CLIP)
@@ -201,6 +202,27 @@ class InfoTests(unittest.TestCase):
     def test_what_the_file_does_not_state_is_not_reported_as_no(self):
         info, _ = self.probe(FIXTURES, "audio", "tone.wav")
         self.assertIsNone(info["audio"][0]["default"])
+
+    def test_unknown_or_nonfinite_metadata_does_not_invent_facts(self):
+        video = _track("Video", frame_rate="Unknown", scan_type="Unknown", rotation="Unknown",
+                       duration="N/A", pixel_aspect_ratio="NaN", bit_rate="inf")
+        info = self.report("Matroska", video, _track("Audio", default="Unknown"))
+        for key in ("frame_rate", "interlaced", "rotation", "duration_sec", "pixel_aspect_ratio", "bit_rate"):
+            self.assertIsNone(info["video"][0][key], key)
+        self.assertIsNone(info["audio"][0]["default"])
+
+    def test_incomplete_webp_is_marked(self):
+        # Keep the WebP container header, as if the transfer stopped before its first image.
+        path = self.save("partial.webp", b"RIFF" + struct.pack("<I", 2000) + b"WEBP")
+        general = _track("General", format="WebP")
+        with mock.patch.object(adapter.MediaInfo, "parse", return_value=SimpleNamespace(tracks=[general, _track("Image")])):
+            self.assertTrue(adapter._report(path)["incomplete"])
+
+    def test_unverified_file_is_not_marked_complete(self):
+        with open(os.path.join(FIXTURES, "image", "landscape.png"), "rb") as f:
+            data = f.read()
+        info, _ = self.probe(self.save("half.png", data[:len(data) // 2]))
+        self.assertIsNone(info["incomplete"])
 
     def test_sound_that_outlasts_the_picture_shows_in_the_lengths(self):
         info = self.report("MPEG-4", _track("Video", format="AVC", duration="2000"), _track("Audio", format="AAC", duration="5000"))
