@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import pikepdf
 
@@ -104,6 +105,52 @@ class PdfcpuTests(unittest.TestCase):
             res = self.invoke(cap, settings={key: "Secret 机密"})
             self.assertIn("机密", res.get("error", {}).get("message", ""), (cap, res))
             self.assertIn("result", self.invoke(cap, settings={key: "Café “50 €”"}), cap)
+
+    def pdf(self, pages):
+        path = os.path.join(self.tmp, "pages.pdf")
+        with pikepdf.new() as pdf:
+            for _ in range(pages):
+                pdf.add_blank_page()
+            pdf.save(path)
+        return path
+
+    def stamped(self, path):
+        """The text of every stamp. pdfcpu writes it as one plain string per line."""
+        with pikepdf.open(path) as pdf:
+            return [b"".join(bytes(operands[0]) for form in page.obj.Resources.XObject.values()
+                             for operands, operator in pikepdf.parse_content_stream(form)
+                             if str(operator) == "Tj").decode("cp1252") for page in pdf.pages]
+
+    def test_percent_signs_are_printed(self):
+        for cap, key, text, expected in (
+            ("watermark", "text", "50% off", ["50% off"] * 2),
+            ("watermark", "text", "100%", ["100%"] * 2),
+            ("watermark", "text", "5%% x", ["5%% x"] * 2),
+            ("page-numbers", "format", "%p of %P, 100% done", ["1 of 2, 100% done", "2 of 2, 100% done"]),
+        ):
+            with self.subTest(text=text):
+                res = self.invoke(f"document.pdf.{cap}@1", self.pdf(2), {key: text})
+                self.assertEqual(self.stamped(res["result"]["outputs"]["document"]["path"]), expected)
+        res = self.invoke("document.pdf.watermark@1", settings={"text": "50%pure"})
+        self.assertIn("space between", res.get("error", {}).get("message", ""), res)
+
+    def test_page_selections_may_have_spaces(self):
+        source = self.pdf(6)
+        for cap, pages, left in (("extract-pages", "2, 4", 2), ("extract-pages", "1 - 3 , 5", 4),
+                                 ("delete-pages", "2, 4", 4), ("rotate", "2, 4", 6)):
+            res = self.invoke(f"document.pdf.{cap}@1", source, {"pages": pages})
+            self.assertEqual(res.get("result", {}).get("outputs", {}).get("document", {}).get("props", {}).get("pages"),
+                             left, (cap, pages, res))
+        res = self.invoke("document.pdf.extract-pages@1", source, {"pages": "1 2"})
+        self.assertIn("error", res)     # never read as page 12
+
+    def test_split_pages_are_listed_in_page_order(self):
+        for span, expected in ((1, [str(n) for n in range(1, 13)]), (5, ["1-5", "6-10", "11-12"])):
+            res = self.invoke("document.pdf.split@1", self.pdf(12), {"span": span})
+            with zipfile.ZipFile(res["result"]["outputs"]["archive"]["path"]) as archive:
+                names = [f"pages_{part}.pdf" for part in expected]
+                self.assertEqual(archive.namelist(), names + ["manifest.json"])
+                self.assertEqual(json.loads(archive.read("manifest.json"))["files"], names)
 
     def test_merge_includes_only_requested_files(self):
         for extras, count in (("", 1), (SAMPLE_PDF, 2)):

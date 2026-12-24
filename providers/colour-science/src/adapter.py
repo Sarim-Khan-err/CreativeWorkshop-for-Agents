@@ -1,14 +1,44 @@
 """Colour provider: speaks provider-protocol@1 for 3D LUT creation, conversion, and image LUT grading."""
+import codecs
 import io
 import json
 import os
 import sys
+import tempfile
 
 import colour
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
 PROVIDER = "colour-science"
+
+
+BLOCK = 1 << 18     # pixels graded at a time: the interpolation needs about 450 bytes for each
+
+
+def _read_lut(path):
+    """Editors on Windows may put an invisible mark at the start of a text file, which the reader takes for data."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data.startswith(codecs.BOM_UTF8):
+        return colour.read_LUT(path)
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, os.path.basename(path))
+        with open(copy, "wb") as f:
+            f.write(data[len(codecs.BOM_UTF8):])
+        return colour.read_LUT(copy)
+
+
+def _grade(lut, image, strength):
+    """Grade a picture block by block. A photo in one piece takes several gigabytes of memory."""
+    pixels = np.asarray(image)
+    out = np.empty_like(pixels)
+    rows = max(1, BLOCK // pixels.shape[1])
+    for top in range(0, len(pixels), rows):
+        block = pixels[top:top + rows].astype(np.float64) / 255.0
+        graded = np.clip(lut.apply(block), 0.0, 1.0)
+        out[top:top + rows] = np.rint(np.clip((1.0 - strength) * block + strength * graded, 0.0, 1.0) * 255.0)
+    return Image.fromarray(out, mode="RGB")
 
 
 def _build_preset_lut(preset, size=17, strength=1.0):
@@ -71,7 +101,7 @@ def lut_create(inp, s, out_dir):
 def lut_convert(inp, s, out_dir):
     fmt = str(s.get("format", "cube")).lower()
     target_size = int(s.get("size", 0))
-    lut = colour.read_LUT(inp)
+    lut = _read_lut(inp)
     if target_size >= 2 and isinstance(lut, colour.LUT3D) and lut.size != target_size:
         grid = colour.LUT3D.linear_table(target_size, lut.domain)
         lut = colour.LUT3D(table=lut.apply(grid), name=lut.name, domain=lut.domain)
@@ -91,33 +121,32 @@ def _to_srgb(im):
     kind = "CMYK" if im.mode == "CMYK" else "L" if im.mode in ("1", "L", "LA") else "RGB"
     if not icc or icc[16:20] != {"CMYK": b"CMYK", "L": b"GRAY", "RGB": b"RGB "}[kind]:
         return im.convert("RGB")
-    profile = ImageCms.ImageCmsProfile(io.BytesIO(icc))
-    return ImageCms.profileToProfile(im.convert(kind), profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
+    try:
+        profile = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        return ImageCms.profileToProfile(im.convert(kind), profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
+    except (ImageCms.PyCMSError, OSError):      # a damaged profile is no reason to refuse the photo
+        return im.convert("RGB")
 
 
 def apply_lut(inp, s, out_dir):
     lut_path = str(s.get("lut_path") or "").strip()
     preset = str(s.get("preset", "warm"))
     strength = max(0.0, min(1.0, float(s.get("strength", 1.0))))
-    lut = colour.read_LUT(lut_path) if lut_path else _build_preset_lut(preset, size=17, strength=1.0)
+    lut = _read_lut(lut_path) if lut_path else _build_preset_lut(preset, size=17, strength=1.0)
     with Image.open(inp) as im:
         im.load()
+        dpi = im.info.get("dpi")
         ImageOps.exif_transpose(im, in_place=True)
         if im.mode.startswith("I;16"):  # Pillow's convert() clips 16-bit grays to white
             im = im.convert("I").point(lambda value: (value + 128) / 257).convert("L")
         has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
         rgba = im.convert("RGBA") if has_alpha else None
-        rgb_img = _to_srgb(im)
-        arr = np.asarray(rgb_img, dtype=np.float64) / 255.0
-        graded = np.clip(lut.apply(arr), 0.0, 1.0)
-        mixed = np.clip((1.0 - strength) * arr + strength * graded, 0.0, 1.0)
-        out_u8 = np.rint(mixed * 255.0).astype(np.uint8)
-        result = Image.fromarray(out_u8, mode="RGB")
+        result = _grade(lut, _to_srgb(im), strength)
         if has_alpha:
             result = result.convert("RGBA")
             result.putalpha(rgba.getchannel("A"))
     out = os.path.join(out_dir, "graded.png")
-    result.save(out, "PNG")
+    result.save(out, "PNG", dpi=dpi)
     return {"image": {"path": out, "format": "png",
                       "props": {"width": result.width, "height": result.height, "format": "png",
                                 "preset": preset if not lut_path else os.path.basename(lut_path)}}}

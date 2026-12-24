@@ -23,8 +23,22 @@ def _parse_pages(spec, total):
     return indices
 
 
+def _open(path):
+    try:
+        return pdfium.PdfDocument(path)
+    except pdfium.PdfiumError as exc:
+        if "password" in str(exc).lower():
+            raise ValueError("this PDF is password-protected. Run document.pdf.decrypt on it first") from exc
+        raise
+
+
+def _clean(text):
+    """PDFium ends lines with CRLF, and puts a control character where a hyphen ends a line."""
+    return text.replace("\r\n", "\n").replace("\x02", "-\n").strip()
+
+
 def extract_text(inp, s, out_dir):
-    pdf = pdfium.PdfDocument(inp)
+    pdf = _open(inp)
     try:
         total = len(pdf)
         indices = _parse_pages(s.get("pages", ""), total)
@@ -33,7 +47,7 @@ def extract_text(inp, s, out_dir):
             page = pdf[idx]
             tp = page.get_textpage()
             try:
-                chunks.append(tp.get_text_bounded().replace("\r\n", "\n").strip())  # PDFium ends lines with CRLF
+                chunks.append(_clean(tp.get_text_bounded()))
             finally:
                 tp.close()
                 page.close()
@@ -52,7 +66,7 @@ def render_pages(inp, s, out_dir):
     fmt = s.get("format", "png")
     scale = dpi / 72.0
 
-    pdf = pdfium.PdfDocument(inp)
+    pdf = _open(inp)
     try:
         pdf.init_forms()  # without this PDFium leaves filled form fields blank
         total = len(pdf)
@@ -91,7 +105,7 @@ def render_pages(inp, s, out_dir):
     if fmt == "jpeg" and max(final.size) > 65500:
         raise ValueError(f"{final.width}x{final.height} is over JPEG's 65500 pixel limit; "
                          "use format png, a lower dpi or a single page")
-    final.save(out, fmt.upper())
+    final.save(out, fmt.upper(), dpi=(dpi, dpi))  # so it prints at the size of the page
     return {"image": {"path": out, "format": fmt,
                       "props": {"width": final.width, "height": final.height, "dpi": dpi,
                                 "pages_rendered": len(imgs), "format": fmt}}}

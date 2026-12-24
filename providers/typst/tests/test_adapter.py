@@ -56,6 +56,34 @@ class TypstTests(unittest.TestCase):
         values = list(compile_pdf.call_args.kwargs["sys_inputs"].values())[1:]
         self.assertEqual(values, ["paid", "true", "void", "false", "notes", "", "qty", "0", "who", "Ann"])
 
+    def markup(self, data):
+        with open(self.data, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        sys.path.insert(0, os.path.dirname(ADAPTER))
+        import adapter
+        adapter.from_template(self.data, {}, self.tmp)      # a real run, so the markup has to be valid
+        with mock.patch.object(adapter.typst, "compile", return_value=b"%PDF-") as compile_pdf:
+            adapter.from_template(self.data, {}, self.tmp)
+        with open(os.path.join(self.tmp, "template.typ"), encoding="utf-8") as f:
+            return f.read(), list(compile_pdf.call_args.kwargs["sys_inputs"].values())[1:]
+
+    def test_rows_become_a_table_with_one_column_per_name(self):
+        rows = [{"item": "Logo", "price": 300}, {"item": "Icons", "note": "x ] #"}]
+        cells = ["item", "price", "note", "Logo", "300", "", "Icons", "", "x ] #"]
+        markup, values = self.markup(rows)
+        self.assertEqual(values, cells)
+        self.assertIn("#table(columns: 3,", markup)
+        markup, values = self.markup({"title": "Invoice", "client": {"name": "Ann"}, "work": rows, "tags": ["a", "b"]})
+        self.assertEqual(values, ["client", "name", "Ann", "work", *cells, "tags", '["a", "b"]'])
+        self.assertEqual(markup.count("#table("), 3)
+
+    def test_nothing_is_made_up_for_missing_data(self):
+        for data in ({}, [], None):
+            with self.assertRaisesRegex(ValueError, "empty"):
+                self.markup(data)
+        markup, values = self.markup({"title": "Only a title"})
+        self.assertEqual((markup.count("#table("), values), (0, []))
+
     def test_byte_order_mark_is_ignored(self):
         for path, capability, port in ((self.txt, "typeset", "text"), (self.data, "from-template", "data")):
             with open(path, encoding="utf-8") as f:

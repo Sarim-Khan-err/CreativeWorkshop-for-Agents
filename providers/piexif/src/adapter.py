@@ -350,11 +350,17 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
         with Image.open(src) as im:
             _require_single_frame(im)
             icc = im.info.get("icc_profile") if keep_icc else None
+            # Read this first: Pillow turns a TIFF, and drops its tag, as soon as the pixels load.
+            turned = im.getexif().get(ExifTags.Base.Orientation, 1) >= 5 and (keep_orientation or im.format == "TIFF")
             clean = ImageOps.exif_transpose(im) if keep_orientation else im.copy()
             clean.info = {k: v for k, v in clean.info.items() if k == "transparency"}
             save_kwargs = {}
             if icc:
                 save_kwargs["icc_profile"] = icc
+            if "dpi" in im.info:  # the print size, which identifies nobody
+                save_kwargs["dpi"] = im.info["dpi"][::-1] if turned else im.info["dpi"]
+            if im.format == "TIFF" and im.info.get("compression") in ("tiff_lzw", "tiff_adobe_deflate", "packbits", "group3", "group4"):
+                save_kwargs["compression"] = im.info["compression"]
             # Without these, Pillow re-encodes at its default quality and visibly degrades the image.
             if im.format == "JPEG":
                 save_kwargs["qtables"] = im.quantization

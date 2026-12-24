@@ -129,10 +129,52 @@ def _restore_profile(path, profile):
         f.write(data)
 
 
+def _print_size(data):
+    """How large the picture prints: a whole PNG chunk, or the unit and density bytes of a JPEG."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return dict(_chunks(data)).get(b"pHYs", b"")
+    if data[:4] == b"\xff\xd8\xff\xe0" and data[6:11] == b"JFIF\0":
+        return data[13:18]
+    return b""
+
+
+def _restore_details(path, source):
+    """Put back what caesium loses without being asked to: the print size, and how long each WebP frame stays.
+
+    It gives every frame the time of the next one, which is visible in any animation with a pause.
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+    size, fixed = _print_size(source), data
+    if data[:3] == b"\xff\xd8\xff" and size and _print_size(data):
+        fixed = data[:13] + size + data[18:]
+    elif data[:8] == b"\x89PNG\r\n\x1a\n" and size and not _print_size(data):
+        fixed = data[:33] + size + data[33:]        # straight after the signature and header
+    elif data[8:12] == b"WEBP" and source[8:12] == b"WEBP":
+        times = [chunk[20:23] for name, chunk in _chunks(source) if name == b"ANMF"]
+        chunks = _chunks(data)
+        if times and len(times) == sum(name == b"ANMF" for name, _ in chunks):
+            fixed = data[:12] + b"".join(chunk[:20] + times.pop(0) + chunk[23:] if name == b"ANMF" else chunk
+                                         for name, chunk in chunks)
+    if fixed != data:
+        with open(path, "wb") as f:
+            f.write(fixed)
+
+
+def _nothing_private(data):
+    """Whether a PNG or WebP can be handed back as it is, without passing on metadata nobody asked to keep."""
+    names = {name for name, _ in _chunks(data)}
+    return bool(names) and not names & {b"eXIf", b"tEXt", b"zTXt", b"iTXt", b"tIME", b"EXIF", b"XMP "}
+
+
 def _run_compress(inp, args, out_dir, max_size=0):
     with open(inp, "rb") as f:
-        if f.read(4) in (b"II*\0", b"MM\0*"):
-            raise Unsupported("TIFF pictures cannot be compressed here")
+        source = f.read()
+    if source[:4] in (b"II*\0", b"MM\0*"):
+        raise Unsupported("TIFF pictures cannot be compressed here")
+    if b"acTL" in source and any(name == b"acTL" for name, _ in _chunks(source)):
+        # Lossy PNG compression only knows still pictures and would keep nothing but the first frame.
+        args = ["--lossless"] + [arg for arg in args if arg in ("--exif", "--keep-orientation")]
     stage = os.path.join(out_dir, "_stage")
     os.makedirs(stage, exist_ok=True)
     proc = subprocess.run([_bin(), "--json"] + args + ["-o", stage, inp],
@@ -156,6 +198,9 @@ def _run_compress(inp, args, out_dir, max_size=0):
         src = files[0] if files else inp
         if files:
             _restore_profile(src, _profile_chunk(inp))
+            _restore_details(src, source)
+            if os.path.getsize(src) >= len(source) and _nothing_private(source):
+                src, files = inp, []        # already smaller than this tool can make it
         # The encoder can return its smallest image even when it misses the target.
         if max_size and os.path.getsize(src) > max_size:
             raise ValueError(f"cannot fit the image within {max_size} bytes. Increase max_size or resize it first")
@@ -186,9 +231,12 @@ def _run_compress(inp, args, out_dir, max_size=0):
 def compress_lossy(inp, s, out_dir):
     quality = int(s.get("quality", 78))
     max_size = int(s.get("max_size", 0))
-    if max_size > 0:                    # leave room for the profile that is put back, and its WebP header
+    if max_size > 0:                    # leave room for the profile and print size that are put back
         profile = _profile_chunk(inp)
-        args = ["--max-size", str(max(1, max_size - len(profile) - 18) if profile else max_size)]
+        with open(inp, "rb") as f:
+            size = _print_size(f.read())
+        extra = (len(profile) + 18 if profile else 0) + (len(size) if len(size) > 5 else 0)
+        args = ["--max-size", str(max(1, max_size - extra))]
     else:
         args = ["-q", str(quality)]
     args.append("--exif" if s.get("keep_metadata", False) else "--keep-orientation")

@@ -227,6 +227,27 @@ class TestPiexifAdapter(unittest.TestCase):
         with open(stripped, "rb") as f:
             self.assertEqual(f.read(), original)
 
+    def test_strip_keeps_the_print_size_and_tiff_compression(self):
+        for ext, options in (("jpg", {}), ("png", {}), ("bmp", {}), ("tif", {"compression": "tiff_lzw"})):
+            for orientation in (1, 6):
+                if ext == "bmp" and orientation != 1:
+                    continue
+                exif = Image.Exif()
+                exif[274], exif[315] = orientation, "Private Person"
+                src = os.path.join(self.tmp.name, f"print.{ext}")
+                extra = {} if ext == "bmp" else {"exif": exif}
+                Image.new("RGB", (60, 40), "red").save(src, dpi=(300, 150), **extra, **options)
+                out = adapter.invoke({"capability": "media.metadata.strip@1", "inputs": {"file": {"path": src}},
+                                      "output_dir": self.tmp.name})["outputs"]["file"]["path"]
+                with self.subTest(ext=ext, orientation=orientation), Image.open(out) as im:
+                    x, y = im.info["dpi"]
+                    want = (300, 150) if orientation == 1 else (150, 300)
+                    self.assertEqual((round(x), round(y)), want)
+                    self.assertEqual(im.size, (60, 40) if orientation == 1 else (40, 60))
+                    self.assertNotIn(315, im.getexif())
+                    if ext == "tif":
+                        self.assertEqual(im.info["compression"], "tiff_lzw")
+
     def test_strip_removes_flac_artwork(self):
         path = os.path.join(self.tmp.name, "song.flac")
         # a FLAC header alone: 44.1 kHz, stereo, 16-bit, no samples

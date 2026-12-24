@@ -1,4 +1,5 @@
 """Provider tests for PyMuPDF redaction adapter."""
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 
 import fitz
+from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
@@ -382,6 +384,185 @@ class PyMuPdfTests(unittest.TestCase):
         }})[0]["result"]["outputs"]["vector"]
         with open(svg["path"], encoding="utf-8") as f:
             self.assertIn("<svg", f.read())
+
+    def compress(self, doc, **settings):
+        """Compress a document, returning the one before and the one after."""
+        folder = tempfile.mkdtemp(dir=self.tmp)
+        source = os.path.join(folder, "before.pdf")
+        doc.save(source)
+        doc.close()
+        response = self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.compress@1", "settings": {"dpi": 72, "jpeg_quality": 80, **settings},
+            "inputs": {"document": {"path": source}}, "output_dir": folder}})[0]
+        out = response["result"]["outputs"]["document"]
+        self.assertEqual(out["props"]["bytes"], os.path.getsize(out["path"]))
+        before, after = fitz.open(source), fitz.open(out["path"])
+        self.addCleanup(before.close)
+        self.addCleanup(after.close)
+        return before, after
+
+    def difference(self, before, after):
+        """The average difference between two first pages, from 0 (the same) to 255."""
+        a, b = (doc[0].get_pixmap(dpi=72).samples for doc in (before, after))
+        self.assertEqual(len(a), len(b))
+        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+    @staticmethod
+    def photo(width=600, height=400, space=fitz.csRGB):
+        """A smooth colorful picture, like a photo."""
+        pixels = bytes(channel for y in range(height) for x in range(width)
+                       for channel in (x * 255 // width, y * 255 // height, 90 + (x + y) % 40))
+        picture = fitz.Pixmap(fitz.csRGB, width, height, pixels, False)
+        return picture if space is fitz.csRGB else fitz.Pixmap(space, picture)
+
+    @staticmethod
+    def raw(doc, dictionary, data=None):
+        """Add an object written in PDF's own language."""
+        xref = doc.get_new_xref()
+        doc.update_object(xref, dictionary)
+        if data is not None:
+            doc.update_stream(xref, data, new=True)
+        return xref
+
+    def test_compressing_keeps_gradients_and_the_text_they_fill(self):
+        doc = fitz.open()
+        page = doc.new_page(width=200, height=200)
+        font = self.raw(doc, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>")
+        shade = self.raw(doc, "<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 200 0]/Extend[true true]"
+                              "/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[0 0 1]/N 1>>>>")
+        page.insert_image((120, 20, 180, 60), pixmap=self.photo())
+        photo = page.get_images()[0]
+        doc.xref_set_key(page.xref, "Resources", f"<</Font<</F {font} 0 R>>/Shading<</S {shade} 0 R>>"
+                         f"/Pattern<</P<</PatternType 2/Shading {shade} 0 R>>>>/XObject<</{photo[7]} {photo[0]} 0 R>>>>")
+        doc.update_stream(page.get_contents()[-1], page.read_contents() + b"\nq 10 10 180 40 re W n /S sh Q "
+                          b"/Pattern cs /P scn BT /F 40 Tf 10 80 Td (Title) Tj ET 10 60 100 10 re f")
+        before, after = self.compress(doc)
+        self.assertLess(self.difference(before, after), 1)
+        self.assertLess(after[0].get_images()[0][2], 100)       # the photo on the same page is still made smaller
+
+    def test_pictures_shrink_to_the_size_they_are_shown_at(self):
+        for name, space in (("color", fitz.csRGB), ("gray", fitz.csGRAY), ("print", fitz.csCMYK)):
+            with self.subTest(space=name):
+                doc = fitz.open()
+                page = doc.new_page(width=200, height=200)
+                page.insert_image((10, 10, 160, 110), pixmap=self.photo(space=space))
+                before, after = self.compress(doc)
+                self.assertEqual(after[0].get_images()[0][2:4], (150, 100))
+                self.assertLess(self.difference(before, after), 2)
+                self.assertLess(os.path.getsize(after.name), os.path.getsize(before.name) / 2)
+
+    def test_a_picture_used_twice_stays_sharp_in_its_larger_place(self):
+        doc = fitz.open()
+        page = doc.new_page(width=700, height=500)
+        xref = page.insert_image((10, 10, 40, 30), pixmap=self.photo())
+        page.insert_image((50, 50, 350, 250), xref=xref)
+        self.assertEqual(self.compress(doc)[1][0].get_images()[0][2:4], (300, 200))
+
+    def test_see_through_pictures_stay_see_through(self):
+        picture = fitz.Pixmap(self.photo(), 1)
+        picture.set_alpha(bytes(255 if x < 300 else 60 for _ in range(400) for x in range(600)))
+        doc = fitz.open()
+        page = doc.new_page(width=200, height=200)
+        page.draw_rect((0, 0, 200, 200), fill=(0, 0.6, 0))
+        page.insert_image((10, 10, 160, 110), pixmap=picture)
+        before, after = self.compress(doc)
+        self.assertLess(self.difference(before, after), 2)
+        self.assertEqual(after[0].get_images()[0][2:4], (150, 100))
+        mask = after[0].get_images()[0][1]
+        self.assertEqual([after.xref_get_key(mask, key)[1] for key in ("Width", "Height")], ["150", "100"])
+
+    def test_shared_transparency_keeps_enough_pixels_for_both_pictures(self):
+        doc = fitz.open()
+        page = doc.new_page(width=350, height=150)
+        picture = fitz.Pixmap(self.photo(), 1)
+        picture.set_alpha(bytes(255 if x % 40 < 20 else 60 for _ in range(400) for x in range(600)))
+        first = page.insert_image((0, 0, 60, 40), pixmap=picture)
+        second = page.insert_image((100, 0, 250, 100), pixmap=self.photo(space=fitz.csGRAY))
+        doc.xref_set_key(second, "SMask", doc.xref_get_key(first, "SMask")[1])
+        before, after = self.compress(doc)
+        images = after[0].get_images()
+        self.assertEqual([image[2] for image in images], [150, 150])
+        self.assertEqual(images[0][1], images[1][1])
+        self.assertGreaterEqual(int(after.xref_get_key(images[0][1], "Width")[1]), 150)
+        self.assertLess(self.difference(before, after), 2)
+
+    def test_pictures_that_state_their_color_range_are_shrunk_too(self):
+        for name, space, decode in (("usual", fitz.csRGB, "[0 1 0 1 0 1]"), ("negative", fitz.csRGB, "[1 0 1 0 1 0]"),
+                                    ("print photo from Photoshop", fitz.csCMYK, "[1 0 1 0 1 0 1 0]")):
+            with self.subTest(range=name):
+                doc = fitz.open()
+                page = doc.new_page(width=200, height=200)
+                xref = page.insert_image((10, 10, 160, 110), pixmap=self.photo(space=space))
+                doc.xref_set_key(xref, "Decode", decode)
+                before, after = self.compress(doc)
+                self.assertEqual(after[0].get_images()[0][2:4], (150, 100))
+                self.assertLess(self.difference(before, after), 2)
+
+    def test_pictures_that_would_be_harmed_are_left_alone(self):
+        stripes = bytes(0xF0 if (y // 2) % 2 else 0x0F for y in range(600) for _ in range(75))
+        colors = bytes((x // 60) % 4 for _ in range(400) for x in range(600))
+        for name, dictionary, data in (
+                ("scan", "/Width 600/Height 600/BitsPerComponent 1/ColorSpace/DeviceGray", stripes),
+                ("stencil", "/Width 600/Height 600/BitsPerComponent 1/ImageMask true", stripes),
+                ("color key", "/Width 600/Height 400/BitsPerComponent 8/Mask[1 1]"
+                              "/ColorSpace[/Indexed/DeviceRGB 3<FF000000FF000000FFFFFF00>]", colors)):
+            with self.subTest(picture=name):
+                doc = fitz.open()
+                page = doc.new_page(width=200, height=200)
+                page.draw_rect((0, 0, 200, 200), fill=(0.8, 0.9, 1))
+                image = self.raw(doc, f"<</Type/XObject/Subtype/Image{dictionary}>>", data)
+                doc.xref_set_key(page.xref, "Resources", f"<</XObject<</I {image} 0 R>>>>")
+                doc.update_stream(page.get_contents()[-1], page.read_contents() + b"\nq 60 0 0 60 50 50 cm /I Do Q")
+                before, after = self.compress(doc)
+                self.assertEqual(self.difference(before, after), 0)
+                self.assertEqual(after[0].get_images()[0][2:4], before[0].get_images()[0][2:4])
+
+    def test_a_slightly_damaged_pdf_still_works(self):
+        path = os.path.join(self.tmp, "damaged.pdf")
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), "Still readable")
+        doc.update_stream(page.get_contents()[-1], page.read_contents() + b"\n/Tag <<1 2>> BDC EMC")
+        doc.save(path)      # a mistake in the page: MuPDF skips it and prints a warning
+        doc.close()
+        for name in ("document.pdf.compress", "document.pdf.redact", "vector.convert.to-svg"):
+            with self.subTest(utility=name):
+                replies = self.call({"method": "invoke", "params": {
+                    "capability": f"{name}@1", "settings": {"terms": "readable"}, "inputs": {"document": {"path": path}},
+                    "output_dir": tempfile.mkdtemp(dir=self.tmp)}})
+                self.assertEqual(len(replies), 1)
+                self.assertIn("result", replies[0])
+
+    def test_a_picture_with_its_own_transparency_is_left_alone(self):
+        data = io.BytesIO()
+        Image.linear_gradient("L").resize((600, 400)).convert("LA").save(data, "JPEG2000")
+        doc = fitz.open()
+        page = doc.new_page(width=200, height=200)
+        xref = page.insert_image((10, 10, 160, 110), pixmap=self.photo(space=fitz.csGRAY))
+        doc.update_stream(xref, data.getvalue(), compress=False)
+        doc.xref_set_key(xref, "Filter", "/JPXDecode")
+        before, after = self.compress(doc)
+        self.assertEqual(self.difference(before, after), 0)
+
+    def test_one_damaged_picture_does_not_stop_the_others(self):
+        doc = fitz.open()
+        page = doc.new_page(width=200, height=200)
+        page.insert_image((10, 10, 160, 110), pixmap=self.photo())
+        damaged = page.insert_image((10, 120, 85, 170), pixmap=self.photo(500, 400))
+        doc.update_stream(damaged, b"not a picture", compress=False)
+        doc.xref_set_key(damaged, "Filter", "/DCTDecode")
+        _, after = self.compress(doc)
+        self.assertEqual({image[2] for image in after[0].get_images()}, {150, 500})
+
+    def test_compressing_never_makes_a_pdf_bigger(self):
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), "Already small")
+        path = os.path.join(self.tmp, "small.pdf")
+        doc.ez_save(path)
+        doc.close()
+        before, after = self.compress(fitz.open(path), deflate=False)
+        self.assertLessEqual(os.path.getsize(after.name), os.path.getsize(before.name))
+        self.assertIn("Already small", after[0].get_text())
 
     def test_fill_reads_short_hex_and_rejects_other_text(self):
         short, named = self.call(*({"method": "invoke", "params": {

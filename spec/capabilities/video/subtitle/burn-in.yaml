@@ -7,7 +7,7 @@ inputs:
 outputs:
   video: { type: Video, primary: true }
 settings:
-  subtitles_path:  { type: string, default: "", description: "path to an SRT or VTT subtitle file (or give it as the subtitle input)" }
+  subtitles_path:  { type: string, default: "", description: "path to an SRT, VTT or ASS subtitle file (or give it as the subtitle input)" }
   text:            { type: string, default: "Sample caption", description: "fallback inline caption text when there is no subtitle file" }
   style:           { type: string, enum: [boxed, bold, highlight], default: boxed, description: "boxed sits on a dark box; bold has a thick outline; highlight is bold and colours the word being said" }
   font_size:       { type: integer, minimum: 0, maximum: 300, default: 24, description: "caption text size in pixels; 0 fits it to the video" }

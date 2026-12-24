@@ -262,6 +262,19 @@ class Adapter(unittest.TestCase):
         out = self.invoke("image.format.convert@1", {"format": "jpeg", "quality": 90})["result"]["outputs"]["image"]
         self.assertEqual(_open_copy(out["path"]).mode, "RGB")
 
+    def test_overlay_margin_only_offsets_corner_positions(self):
+        base = self.png("base.png", Image.new("RGB", (100, 100), "red"))
+        logo = self.png("logo.png", Image.new("RGB", (100, 100), "blue"))
+        for position, scale, box in (
+            ("center", 1, (0, 0, 100, 100)),
+            ("center", 0.9, (5, 5, 95, 95)),
+            ("bottom-right", 0.5, (34, 34, 84, 84)),
+        ):
+            with self.subTest(position=position, scale=scale):
+                settings = {"overlay_path": logo, "position": position, "scale": scale, "opacity": 1}
+                out = self.invoke("image.composite.overlay@1", settings, base)["result"]["outputs"]["image"]
+                self.assertEqual(_open_copy(out["path"]).getchannel("B").getbbox(), box)
+
     def test_transparent_padding_and_border_keep_partial_alpha(self):
         pixel = (220, 80, 40, 128)
         path = self.png("translucent.png", Image.new("RGBA", (1, 1), pixel))
@@ -495,6 +508,19 @@ class Adapter(unittest.TestCase):
         im = _open_copy(res["result"]["outputs"]["image"]["path"])
         self.assertGreater(im.width, 32)
         self.assertGreater(im.height, 32)
+
+    def test_webp_keeps_transparency_around_moving_opaque_frames(self):
+        frames = []
+        for i in range(3):
+            image = Image.new("RGBA", (48, 16))
+            image.paste("orange", (16 * i, 0, 16 * i + 16, 16))
+            frames.append((f"{i}.png", image))
+        out = self.from_frames("image.animated.assemble", self.frames_zip(frames), {"format": "webp"})
+        with Image.open(out["image"]["path"]) as animation:
+            self.assertEqual(animation.n_frames, len(frames))
+            for i, (_, frame) in enumerate(frames):
+                animation.seek(i)
+                self.assertEqual(animation.convert("RGBA").getchannel("A").tobytes(), frame.getchannel("A").tobytes())
 
     def test_gif_from_transparent_frames_stays_transparent(self):
         frames = os.path.join(self.dir, "frames.zip")
@@ -876,6 +902,7 @@ class Adapter(unittest.TestCase):
 
     def test_text_the_font_cannot_draw_is_an_error(self):
         path = os.path.join(self.dir, "words.txt")
+        photo = self.png("photo.png", Image.new("RGB", (300, 200)))
         for text, missing in (("Hello, it\u2019s 50% off!\nBye", None), ("Hi \u062e\u0648\u0634", "\u062e\u0648\u0634"),
                               ("Caf\u00e9", "\u00e9"), ("\u6b22\u8fce", "\u6b22\u8fce")):
             with open(path, "w", encoding="utf-8") as f:
@@ -883,12 +910,91 @@ class Adapter(unittest.TestCase):
             typeset = self.call({"method": "invoke", "params": {
                 "capability": "design.typeset.text-image", "settings": {},
                 "inputs": {"text": {"path": path}}, "output_dir": self.dir}})[0]
-            for reply in (typeset, self.invoke("image.composite.text", {"text": text}),
-                          self.invoke("image.composite.watermark", {"text": text})):
+            for reply in (typeset, self.invoke("image.composite.text", {"text": text}, photo),
+                          self.invoke("image.composite.watermark", {"text": text}, photo)):
                 if missing is None:
                     self.assertIn("result", reply)
                 else:
                     self.assertIn(missing, reply["error"]["message"])
+
+    def ink(self, capability, settings, size=(200, 100)):
+        """The box that holds every dark pixel drawn on a white picture, and how many there are."""
+        path = self.png("white.png", Image.new("RGB", size, "white"))
+        reply = self.invoke(capability, settings, path)
+        with Image.open(reply["result"]["outputs"]["image"]["path"]) as im:
+            self.assertEqual(im.size, size)
+            dark = im.convert("L").point(lambda v: 255 if v < 200 else 0)
+        return dark.getbbox(), dark.histogram()[255]
+
+    def test_long_text_is_wrapped_or_shrunk_instead_of_cut_off(self):
+        text = "This caption is much wider than the picture it is written on"
+        black = {"text": text, "color": "#000000"}
+        for size in ((200, 100), (100, 300), (480, 60)):
+            for capability, settings, places in (
+                    ("image.composite.text", {"stroke_width": 0}, ("bottom", "center", "top-left", "bottom-right")),
+                    ("image.composite.watermark", {"opacity": 1}, ("bottom-right", "top-left", "center"))):
+                for place in places:
+                    with self.subTest(size=size, capability=capability, place=place):
+                        key = "position" if "text" in capability.split(".") else "placement"
+                        box, _ = self.ink(capability, {**black, **settings, key: place}, size)
+                        self.assertGreater(min(box[0], box[1], size[0] - box[2], size[1] - box[3]), 0, box)
+                        self.assertGreater(box[2] - box[0], size[0] * 0.3)
+
+    def test_long_text_keeps_its_size_when_wrapping_is_enough(self):
+        settings = {"color": "#000000", "stroke_width": 0, "size": 24, "position": "center"}
+        one, _ = self.ink("image.composite.text", {**settings, "text": "HHHH"}, (200, 200))
+        two, _ = self.ink("image.composite.text", {**settings, "text": "HHHH HHHH HHHH"}, (200, 200))
+        self.assertGreater(two[3] - two[1], 2 * (one[3] - one[1]))
+        _, letter = self.ink("image.composite.text", {**settings, "text": "H"}, (200, 200))
+        _, all_letters = self.ink("image.composite.text", {**settings, "text": "HHHH HHHH HHHH"}, (200, 200))
+        self.assertAlmostEqual(all_letters / letter, 12, delta=1)
+
+    def test_a_long_tiled_watermark_shows_every_word(self):
+        settings = {"color": "#000000", "opacity": 1, "size": 40, "placement": "tiled"}
+        for size in ((200, 100), (100, 300)):
+            box, count = self.ink("image.composite.watermark", {**settings, "text": "Not for sale, sample picture only"}, size)
+            self.assertIsNotNone(box, "nothing was drawn")
+            self.assertGreater(count, 150)
+
+    def test_text_that_can_never_fit_is_refused(self):
+        for capability in ("image.composite.text", "image.composite.watermark"):
+            reply = self.invoke(capability, {"text": "far too many words " * 20})
+            self.assertIn("too long", reply["error"]["message"])
+
+    def test_pixelate_averages_each_block(self):
+        checker = Image.new("RGB", (40, 40))
+        checker.putdata([(255, 255, 255) if (x // 2 + y // 2) % 2 else (0, 0, 0) for y in range(40) for x in range(40)])
+        for mode in ("RGB", "P", "1", "L"):
+            path = self.png("checker.png", checker.convert(mode))
+            reply = self.invoke("image.filter.pixelate", {"block_size": 20}, path)
+            with Image.open(reply["result"]["outputs"]["image"]["path"]) as im:
+                for value in im.convert("RGB").getpixel((5, 5)):
+                    self.assertAlmostEqual(value, 128, delta=3, msg=mode)
+        cutout = Image.new("RGBA", (40, 40), (0, 255, 0, 0))
+        cutout.paste((255, 0, 0, 255), (0, 0, 10, 40))
+        reply = self.invoke("image.filter.pixelate", {"block_size": 20}, self.png("cutout.png", cutout))
+        with Image.open(reply["result"]["outputs"]["image"]["path"]) as im:
+            self.assertEqual(im.getpixel((5, 5))[:3], (255, 0, 0))
+            self.assertAlmostEqual(im.getpixel((5, 5))[3], 128, delta=1)
+            self.assertEqual(im.getpixel((35, 5))[3], 0)
+
+    def test_animation_frames_of_another_shape_are_not_stretched(self):
+        path = os.path.join(self.dir, "mixed.zip")
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, size in (("1.png", (60, 60)), ("2.png", (120, 60)), ("3.png", (30, 30))):
+                data = io.BytesIO()
+                Image.new("RGB", size, "red").save(data, "PNG")
+                zf.writestr(name, data.getvalue())
+        for fmt in ("gif", "webp"):
+            reply = self.call({"method": "invoke", "params": {
+                "capability": "image.animated.assemble", "settings": {"format": fmt},
+                "inputs": {"frames": {"path": path}}, "output_dir": self.dir}})[0]
+            boxes = []
+            with Image.open(reply["result"]["outputs"]["image"]["path"]) as im:
+                for i in range(im.n_frames):
+                    im.seek(i)
+                    boxes.append(im.convert("RGBA").getchannel("A").point(lambda a: 255 if a > 127 else 0).getbbox())
+            self.assertEqual(boxes, [(0, 0, 60, 60), (0, 15, 60, 45), (0, 0, 60, 60)], fmt)
 
 
 if __name__ == "__main__":

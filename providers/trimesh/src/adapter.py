@@ -47,11 +47,23 @@ def _color_corners(mesh):
     mesh.visual = trimesh.visual.ColorVisuals(mesh, vertex_colors=np.rint(colors).astype(np.uint8))
 
 
+def _paint_as_texture(mesh):
+    """Move the colours of a mesh into a picture, so it can join textured parts without either losing its look."""
+    skin = mesh.visual.to_texture()
+    mesh.visual = trimesh.visual.TextureVisuals(uv=skin.uv, material=trimesh.visual.material.PBRMaterial(
+        baseColorTexture=skin.material.image, metallicFactor=0.0))
+
+
 def _load_mesh(path):
     scene = trimesh.load_scene(path)
-    for part in scene.geometry.values():
-        if isinstance(part, trimesh.Trimesh) and part.visual.kind == "face":
+    parts = [part for part in scene.geometry.values() if isinstance(part, trimesh.Trimesh) and len(part.faces)]
+    for part in parts:
+        if part.visual.kind == "face":
             _color_corners(part)
+    if any(part.visual.kind == "texture" for part in parts):
+        for part in parts:
+            if part.visual.kind != "texture":
+                _paint_as_texture(part)
     loaded = scene.to_mesh()
     if isinstance(loaded, trimesh.Scene):
         geoms = list(loaded.geometry.values())
@@ -63,27 +75,38 @@ def _load_mesh(path):
     return loaded
 
 
+def _welded(mesh):
+    """A copy joined by position alone. Files repeat a vertex wherever the texture or shading has a seam,
+    and those seams are not gaps in the shape."""
+    shape = trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces, process=False)
+    shape.merge_vertices()
+    return shape
+
+
 def _export_mesh(mesh, out_dir, fmt):
     out = os.path.join(out_dir, f"mesh.{fmt}")
     options = {"embed_buffers": True} if fmt == "gltf" else {}
+    if fmt == "ply" and mesh.visual.kind == "texture":      # PLY holds no picture: give each corner its colour
+        mesh.visual = mesh.visual.to_color()
     mesh.export(out, file_type=fmt, **options)
     return {"mesh": {"path": out, "format": fmt,
                      "props": {"vertices": int(len(mesh.vertices)), "faces": int(len(mesh.faces)),
-                               "watertight": bool(mesh.is_watertight), "format": fmt,
+                               "watertight": bool(_welded(mesh).is_watertight), "format": fmt,
                                "bytes": os.path.getsize(out)}}}
 
 
 def analyze_inspect(inp, s, out_dir):
     mesh = _load_mesh(inp)
+    shape = _welded(mesh)
     bounds = [[round(float(x), 6) for x in row] for row in mesh.bounds.tolist()]
     extents = [round(float(x), 6) for x in mesh.extents.tolist()]
     report = {
         "vertices": int(len(mesh.vertices)),
         "faces": int(len(mesh.faces)),
-        "edges": len(mesh.edges_unique),
-        "is_watertight": bool(mesh.is_watertight),
-        "is_winding_consistent": bool(mesh.is_winding_consistent),
-        "euler_number": int(mesh.euler_number),
+        "edges": len(shape.edges_unique),
+        "is_watertight": bool(shape.is_watertight),
+        "is_winding_consistent": bool(shape.is_winding_consistent),
+        "euler_number": int(shape.euler_number),
         "bounds_min": bounds[0],
         "bounds_max": bounds[1],
         "extents": extents,
@@ -97,7 +120,9 @@ def analyze_inspect(inp, s, out_dir):
 
 
 def analyze_measure(inp, s, out_dir):
-    mesh = _load_mesh(inp)
+    mesh = _welded(_load_mesh(inp))
+    if mesh.is_watertight and mesh.is_winding_consistent and mesh.volume < 0:
+        mesh.invert()       # a closed shape written inside out still has a size
     extents = [round(float(x), 6) for x in mesh.extents.tolist()]
     com = [round(float(x), 6) for x in mesh.center_mass.tolist()] if mesh.is_volume else [
         round(float(x), 6) for x in mesh.centroid.tolist()
@@ -122,9 +147,20 @@ def mesh_repair(inp, s, out_dir):
     mesh.merge_vertices()
     mesh.update_faces(mesh.nondegenerate_faces())
     mesh.update_faces(mesh.unique_faces())
-    trimesh.repair.fill_holes(mesh)
+    # Repair the joined shape, then copy the result back, so texture seams are neither lost nor filled as holes.
+    shape = _welded(mesh)
+    whole = (np.diff(np.sort(shape.faces, axis=1), axis=1) > 0).all(axis=1)
+    mesh.update_faces(whole)
+    shape.update_faces(whole)
+    before = shape.faces.copy()
+    seamed = np.zeros(len(shape.vertices), dtype=np.int64)
+    seamed[before] = mesh.faces
+    trimesh.repair.fill_holes(shape)
     # Each body needs its own outward check, or an inside-out part stays that way.
-    trimesh.repair.fix_normals(mesh, multibody=True)
+    trimesh.repair.fix_normals(shape, multibody=True)
+    kept, added = shape.faces[:len(before)], shape.faces[len(before):]
+    order = (kept[:, :, None] == before[:, None, :]).argmax(axis=2)      # a flipped face lists its corners in reverse
+    mesh.faces = np.vstack((np.take_along_axis(np.asarray(mesh.faces), order, axis=1), seamed[added]))
     return _export_mesh(mesh, out_dir, fmt)
 
 

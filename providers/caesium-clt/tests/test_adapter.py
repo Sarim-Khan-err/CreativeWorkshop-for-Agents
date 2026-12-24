@@ -34,6 +34,19 @@ ALPHA_WEBP = (      # 8x8, transparent, with a colour profile and an orientation
 
 sys.path.insert(0, os.path.dirname(ADAPTER))
 import adapter  # noqa: E402
+MOVING_WEBP = (      # 16x16, four frames shown for 100, 200, 300 and 400 ms
+    "UklGRuYAAABXRUJQVlA4WAoAAAACAAAADwAADwAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAA8AAA8AAGQAAAJWUDhMDwAAAC8PwAMABxD9"
+    "j/4HIqL/AQBBTk1GKAAAAAAAAAAAAA8AAA8AAMgAAABWUDhMDwAAAC8PwAMAB9D/iP4HIqL/AQBBTk1GKAAAAAAAAAAAAA8AAA8AACwBAABWUDhM"
+    "DwAAAC8PwAMABxDR//4HIqL/AQBBTk1GKgAAAAAAAAAAAA8AAA8AAJABAABWUDhMEQAAAC8PwAMAB9D//ve//4GI6H8AAA=="
+)
+MOVING_PNG = (      # 16x16, the same four frames
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAACGFjVEwAAAAEAAAAAHzNZtAAAAAaZmNUTAAAAAAAAAAQAAAAEAAAAAAAAAAAAAEA"
+    "BQAAaBqIGAAAACVJREFUeJxj/M/A8J+BAsBEieZRAyCAiYFCwDRqAMNoGDBQHgYAWG0CHuZTvPwAAAAaZmNUTAAAAAEAAAAQAAAAEAAAAAAAAAAA"
+    "AAEABQAA82lizAAAAClmZEFUAAAAAnicY2T4z/CfgQLARInmUQMggImBQsA0agDDaBgwUB4GAFduAh4/QZG3AAAAGmZjVEwAAAADAAAAEAAAABAA"
+    "AAAAAAAAAAABAAUAAB7/sSUAAAApZmRBVAAAAAR4nGNkYPj/n4ECwESJ5lEDIICJgULANGoAw2gYMFAeBgBWbwIeENphhAAAABpmY1RMAAAABQAA"
+    "ABAAAAAQAAAAAAAAAAAAAQAFAADzNcNfAAAAKmZkQVQAAAAGeJxj/P///38GCgATJZpHDYAAJgYKAdOoAQyjYcBAeRgAAGvKBBzATaYHAAAAAElF"
+    "TkSuQmCC"
+)
 
 
 class CaesiumTests(unittest.TestCase):
@@ -194,6 +207,62 @@ class CaesiumTests(unittest.TestCase):
             # Orientation entry (tag 0x0112, SHORT, count 1, value 6) in either byte order.
             self.assertTrue(b"\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06" in data
                             or b"\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00" in data, cap)
+
+
+    def save(self, name, data):
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def test_animations_keep_their_frames_and_timing(self):
+        webp = self.save("moving.webp", base64.b64decode(MOVING_WEBP))
+        png = self.save("moving.png", base64.b64decode(MOVING_PNG))
+        for capability in ("image.compress.lossy@1", "image.compress.optimize@1", "image.animated.optimize@1"):
+            with self.subTest(capability=capability):
+                data, at, times = self.compress(webp, capability, {}), 12, []
+                while at < len(data):
+                    size = int.from_bytes(data[at + 4:at + 8], "little")
+                    if data[at:at + 4] == b"ANMF":
+                        times.append(int.from_bytes(data[at + 20:at + 23], "little"))
+                    at += 8 + size + size % 2
+                self.assertEqual(times, [100, 200, 300, 400])
+                self.assertEqual(self.compress(png, capability, {}).count(b"fcTL"), 4)
+
+    def test_animation_after_a_long_png_comment(self):
+        png = base64.b64decode(MOVING_PNG)
+        text = b"tEXtComment\0" + b"a" * 5000
+        chunk = struct.pack(">I", len(text) - 4) + text + struct.pack(">I", zlib.crc32(text))
+        path = self.save("commented.png", png[:33] + chunk + png[33:])
+        self.assertEqual(self.compress(path, "image.compress.lossy@1", {}).count(b"fcTL"), 4)
+
+    def test_print_size_survives(self):
+        def chunk(name, data):
+            return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+        rows = b"".join(b"\0" + bytes((x * y) % 256 for x in range(192)) for y in range(64))
+        density = chunk(b"pHYs", struct.pack(">IIB", 11811, 11811, 1))
+        png = self.save("print.png", b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0))
+                        + density + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+        jpeg = base64.b64decode(ROTATED_JPEG)
+        jpeg = self.save("print.jpg", jpeg[:13] + b"\x01\x01\x2c\x01\x2c" + jpeg[18:])
+        for capability in ("image.compress.lossy@1", "image.compress.optimize@1"):
+            with self.subTest(capability=capability):
+                data = self.compress(png, capability, {})
+                self.assertEqual(data.count(density), 1)
+                self.assertLess(data.index(density), data.index(b"IDAT"))
+                self.assertEqual(self.compress(jpeg, capability, {})[13:18], b"\x01\x01\x2c\x01\x2c")
+
+    def test_compression_never_makes_a_picture_larger(self):
+        def chunk(name, data):
+            return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+        rows = b"".join(b"\0" + b"".join(struct.pack(">H", x * 256) for x in range(256)) for _ in range(64))
+        parts = [b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 64, 16, 0, 0, 0, 0)),
+                 chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")]
+        plain = b"".join(parts)
+        self.assertEqual(self.compress(self.save("plain.png", plain), "image.compress.lossy@1", {}), plain)
+        # The original must not come back when that would pass on a private note.
+        noted = self.save("noted.png", chunk(b"tEXt", b"Comment\0home address").join(parts))
+        self.assertNotIn(b"home address", self.compress(noted, "image.compress.lossy@1", {}))
 
 
 if __name__ == "__main__":

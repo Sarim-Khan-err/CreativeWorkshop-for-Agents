@@ -519,7 +519,11 @@ def sharpen(image, s):
 def pixelate(image, s):
     block = max(2, int(s.get("block_size", 12)))
     small = (max(1, image.width // block), max(1, image.height // block))
-    return image.resize(small, Image.Resampling.NEAREST).resize(image.size, Image.Resampling.NEAREST)
+    if _has_alpha(image):
+        image = image.convert("RGBA")  # averaged by visibility, so hidden colours stay hidden
+    elif image.mode in ("P", "1"):     # these can only be sampled, not averaged
+        image = image.convert("RGB" if image.mode == "P" else "L")
+    return image.resize(small, Image.Resampling.BOX).resize(image.size, Image.Resampling.NEAREST)
 
 
 def vignette(image, s):
@@ -633,6 +637,54 @@ def _text_font(size, text):
     return font
 
 
+def _wrap(text, font, width):
+    """Break lines between words where they would be wider than this."""
+    lines = []
+    for line in text.split("\n"):
+        words = line.split(" ")
+        current = words[0]
+        for word in words[1:]:
+            if font.getlength(f"{current} {word}") <= width:
+                current += " " + word
+            else:
+                lines.append(current)
+                current = word
+        lines.append(current)
+    return "\n".join(lines)
+
+
+def _fit_text(text, size, stroke, room, gx, angle=0):
+    """Lay out text so that all of it shows: as asked if it fits, else on more lines, else smaller too."""
+    draw = ImageDraw.Draw(Image.new("L", (1, 1)))
+    _text_font(size, text)  # refuses what the font cannot draw
+    cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    longest = min(room[0] / cos, room[1] / sin if sin else math.inf)
+    widths = [longest * part for part in ((1, 0.8, 0.6, 0.4) if angle else (1,))]  # slanted lines need more room
+    asked = size
+    while size >= min(6, asked):
+        font = ImageFont.load_default(size=size)
+        edge = max(1, round(stroke * size / asked)) if stroke else 0
+        for lines in dict.fromkeys([text] + [_wrap(text, font, width - 2 * edge) for width in widths]):
+            style = {"font": font, "stroke_width": edge}
+            if lines != text:
+                style["align"] = "left" if gx == 0 else "right" if gx == 1 else "center"
+            box = draw.multiline_textbbox((0, 0), lines, **style)
+            w, h = box[2] - box[0], box[3] - box[1]
+            if w * cos + h * sin <= room[0] and w * sin + h * cos <= room[1]:
+                return lines, style, tuple(round(v) for v in box)
+        size = min(size - 1, int(size * 0.95))
+    raise ValueError("the text is too long to be readable on this picture. Use a shorter text or a larger picture")
+
+
+def _place(side, length, margin, gravity):
+    """Where text starts along one side. The margin gives way before the text does."""
+    return min(margin, max(0, side - length) // 2) + round(max(0, side - length - 2 * margin) * gravity)
+
+
+def _text_room(side, margin):
+    return max(side - 2 * margin, side // 2)
+
+
 def composite_text(image, s):
     text = _plain_text(str(s.get("text", "Sample text")))
     size = int(s.get("size", 32))
@@ -645,15 +697,11 @@ def composite_text(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = _text_font(size, text)
-    bbox = draw.multiline_textbbox((0, 0), text, font=font, stroke_width=stroke_w)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    avail_w = max(0, base.width - tw - 2 * margin)
-    avail_h = max(0, base.height - th - 2 * margin)
-    x = margin + round(avail_w * gx) - bbox[0]
-    y = margin + round(avail_h * gy) - bbox[1]
-    draw.multiline_text((x, y), text, font=font, fill=fill,
-                        stroke_width=stroke_w, stroke_fill=stroke_fill if stroke_w else None)
+    room = _text_room(base.width, margin), _text_room(base.height, margin)
+    text, style, bbox = _fit_text(text, size, stroke_w, room, gx)
+    x = _place(base.width, bbox[2] - bbox[0], margin, gx) - bbox[0]
+    y = _place(base.height, bbox[3] - bbox[1], margin, gy) - bbox[1]
+    draw.multiline_text((x, y), text, fill=fill, stroke_fill=stroke_fill if stroke_w else None, **style)
     out = Image.alpha_composite(base, overlay)
     return out if _has_alpha(image) else out.convert("RGB")
 
@@ -669,24 +717,26 @@ def watermark(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = _text_font(size, text)
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
 
     if placement == "tiled":
-        tile = Image.new("RGBA", (tw + size * 2, th + size * 2), (0, 0, 0, 0))
-        ImageDraw.Draw(tile).text((size - bbox[0], size - bbox[1]), text, font=font, fill=fill)
+        text, style, bbox = _fit_text(text, size, 0, base.size, 0.5, angle=30)
+        gap = round(style["font"].size)
+        tile = Image.new("RGBA", (max(1, bbox[2] - bbox[0]) + gap * 2, max(1, bbox[3] - bbox[1]) + gap * 2), (0, 0, 0, 0))
+        ImageDraw.Draw(tile).multiline_text((gap - bbox[0], gap - bbox[1]), text, fill=fill, **style)
         tile = tile.rotate(30, expand=True, resample=Image.Resampling.BICUBIC)
-        step_x, step_y = max(1, tile.width), max(1, tile.height)
-        for y in range(0, base.height, step_y):
-            for x in range(0, base.width, step_x):
-                overlay.alpha_composite(tile, (x, y))
+        # Center a tile that is larger than the picture: its corners are empty.
+        left, top = (min(0, side - length) // 2 for side, length in zip(base.size, tile.size))
+        for y in range(top, base.height, tile.height):
+            for x in range(left, base.width, tile.width):
+                overlay.paste(tile, (x, y))
     else:
         margin = max(12, size // 2)
         gx, gy = GRAVITY[placement]
-        x = margin + round(max(0, base.width - tw - 2 * margin) * gx) - bbox[0]
-        y = margin + round(max(0, base.height - th - 2 * margin) * gy) - bbox[1]
-        draw.text((x, y), text, font=font, fill=fill)
+        room = _text_room(base.width, margin), _text_room(base.height, margin)
+        text, style, bbox = _fit_text(text, size, 0, room, gx)
+        x = _place(base.width, bbox[2] - bbox[0], margin, gx) - bbox[0]
+        y = _place(base.height, bbox[3] - bbox[1], margin, gy) - bbox[1]
+        draw.multiline_text((x, y), text, fill=fill, **style)
 
     out = Image.alpha_composite(base, overlay)
     return out if _has_alpha(image) else out.convert("RGB")
@@ -954,9 +1004,13 @@ def composite_overlay(image, s):
     if opacity < 1.0:
         alpha = ov.getchannel("A").point(lambda a: int(round(a * opacity)))
         ov.putalpha(alpha)
-    gx, gy = GRAVITY.get(pos, (1.0, 1.0))
-    x = margin + round(max(0, base.width - ov.width - 2 * margin) * gx)
-    y = margin + round(max(0, base.height - ov.height - 2 * margin) * gy)
+    if pos == "center":
+        x = round((base.width - ov.width) / 2)
+        y = round((base.height - ov.height) / 2)
+    else:
+        gx, gy = GRAVITY.get(pos, (1.0, 1.0))
+        x = margin + round(max(0, base.width - ov.width - 2 * margin) * gx)
+        y = margin + round(max(0, base.height - ov.height - 2 * margin) * gy)
     base.alpha_composite(ov, (x, y))
     return base if _has_alpha(image) else base.convert("RGB")
 
@@ -1060,7 +1114,8 @@ def animated_assemble(zip_path, s, output_dir):
     fmt = str(s.get("format", "gif")).lower()
     frames = [im for _, im in _load_frames_from_zip(zip_path)]
     w, h = frames[0].size
-    norm = [f if f.size == (w, h) else f.resize((w, h), Image.Resampling.LANCZOS) for f in frames]
+    # Fit frames of another shape inside the first one's size, never stretch them.
+    norm = [f if f.size == (w, h) else ImageOps.pad(f, (w, h), Image.Resampling.LANCZOS, color=(0, 0, 0, 0)) for f in frames]
     # GIF counts time in 10 ms steps, and players slow a 10 ms frame down to 100 ms.
     unit = 10 if fmt == "gif" else 1
     requested = fps
@@ -1069,11 +1124,14 @@ def animated_assemble(zip_path, s, output_dir):
     ends = [round(i * 1000.0 / fps / unit) * unit for i in range(len(norm) + 1)]
     durations = [end - start for start, end in zip(ends, ends[1:])]
     out = os.path.join(output_dir, f"animation.{fmt}")
+    transparent = any(f.getchannel("A").getextrema()[0] < 255 for f in norm)
     if fmt == "webp":
-        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:], duration=durations, loop=loop)
+        # Cropping frames to opaque rectangles can make WebP lose the canvas alpha flag.
+        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:],
+                     duration=durations, loop=loop, kmax=1 if transparent else None)
     else:
         options = {"optimize": True}
-        if any(f.getchannel("A").getextrema()[0] < 255 for f in norm):
+        if transparent:
             norm = [_gif_frame(f) for f in norm]
             options = {"disposal": 2, "optimize": False}  # keep the reserved palette entry
         else:

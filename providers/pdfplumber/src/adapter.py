@@ -4,8 +4,13 @@ import importlib.metadata
 import json
 import os
 import sys
+from collections import Counter
 
 import pdfplumber
+from pdfminer.pdfdocument import PDFPasswordIncorrect
+from pdfplumber.utils.exceptions import PdfminerException
+from pdfplumber.table import Table
+from pdfplumber.utils import extract_text
 
 PROVIDER = "pdfplumber"
 
@@ -33,15 +38,85 @@ def _parse_pages(spec, total):
     return picked
 
 
+def _open(path):
+    try:
+        return pdfplumber.open(path)
+    except PdfminerException as exc:
+        if any(isinstance(arg, PDFPasswordIncorrect) for arg in exc.args):
+            raise ValueError("this PDF is password-protected. Run document.pdf.decrypt on it first") from exc
+        raise
+
+
+def _single_letters(page):
+    """Many PDFs make text bold by drawing it twice, slightly shifted. Read each letter once.
+
+    The shift is far smaller than the narrowest letter, so real double letters such as "ll" stay.
+    """
+    sizes = [max(char["width"], char["height"]) for char in page.chars if char["text"].strip()]
+    # Horizontal scaling can make the advance much smaller than the height.
+    advances = [abs(c["adv"]) for c in page.chars if c["adv"] and c["text"].strip()]
+    tolerance = min(1, min(sizes, default=10) / 10, min(advances, default=2) * 0.6)
+    return page.dedupe_chars(tolerance=tolerance) if sizes else page
+
+
+def _turns(char):
+    """The quarter turns clockwise that make this character upright."""
+    a, b, _, d = char["matrix"][:4]
+    if abs(b) > abs(a):
+        return 1 if b > 0 else 3
+    return 2 if a < 0 and d < 0 else 0
+
+
+def _turn(box, turns):
+    x0, top, x1, bottom = box
+    for _ in range(turns):
+        x0, top, x1, bottom = -bottom, x0, -top, x1
+    return x0, top, x1, bottom
+
+
+def _turn_char(char, turns):
+    x0, top, x1, bottom = _turn((char["x0"], char["top"], char["x1"], char["bottom"]), turns)
+    return {**char, "x0": x0, "top": top, "x1": x1, "bottom": bottom, "doctop": top, "upright": True}
+
+
+def _inside(char, box):
+    x, y = (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2
+    return box[0] <= x < box[2] and box[1] <= y < box[3]
+
+
+def _cell_text(chars):
+    by_turns = {}
+    for char in chars:
+        by_turns.setdefault(_turns(char), []).append(char)
+    return "\n".join(extract_text([_turn_char(c, turns) for c in group] if turns else group)
+                     for turns, group in by_turns.items())
+
+
+def _table_rows(table):
+    """The table as it is read. The library reads every cell as if its text were upright."""
+    chars = [c for c in table.page.chars if _inside(c, table.bbox)]
+    if not any(map(_turns, chars)):
+        return table.extract()
+    text, votes = {}, Counter()
+    for cell in table.cells:
+        inside = [c for c in chars if _inside(c, cell)]
+        text[cell] = _cell_text(inside)
+        votes.update(turns for turns, _ in Counter(map(_turns, inside)).most_common(1))
+    # Sideways headings leave most cells upright; a sideways table does not.
+    turns = next((t for t, count in votes.items() if count * 2 > votes.total()), 0)
+    turned = {_turn(cell, turns): cell for cell in table.cells}
+    return [[cell and text[turned[cell]] for cell in row.cells] for row in Table(table.page, list(turned)).rows]
+
+
 def extract_tables(inp, s, out_dir):
     fmt = str(s.get("format", "json")).lower()
     tables_out = []
     total_rows = 0
-    with pdfplumber.open(inp) as pdf:
+    with _open(inp) as pdf:
         pages = _parse_pages(s.get("pages", ""), len(pdf.pages))
         for page_num in pages:
-            page = pdf.pages[page_num - 1]
-            extracted = page.extract_tables() or []
+            page = _single_letters(pdf.pages[page_num - 1])
+            extracted = [_table_rows(table) for table in page.find_tables()]
             for idx, rows in enumerate(extracted, start=1):
                 clean_rows = [["" if cell is None else str(cell).strip() for cell in row] for row in rows]
                 tables_out.append({"page": page_num, "table_index": idx, "rows": clean_rows})

@@ -148,6 +148,27 @@ class FFmpegAdapterTests(unittest.TestCase):
                                 check=True, capture_output=True).stdout
         self.assertEqual([pixels[at] > 128 for at in range(0, len(pixels), 64 * 64)], [False, True, False, True])
 
+    def test_mac_zip_of_mixed_formats_skips_finder_data(self):
+        archive = os.path.join(self.tmp, "mac.zip")
+        with zipfile.ZipFile(archive, "w") as zf:
+            for name in ("1.png", "2.jpg"):
+                path = os.path.join(self.tmp, name)
+                subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1", path],
+                               check=True, capture_output=True)
+                zf.write(path, f"shots/{name}")
+                zf.writestr(f"__MACOSX/shots/._{name}", b"\0\5\x16\7" + b"\0" * 116)
+        res = self.invoke("video.frames.assemble@1", "frames", archive, {"fps": 2})
+        self.assertEqual(res["result"]["outputs"]["video"]["props"]["duration"], 1.0)
+
+    def test_every_split_clip_has_the_length_asked_for(self):
+        for rate in ("24", "30", "30000/1001"):
+            with self.subTest(rate=rate):
+                clip = os.path.join(self.tmp, "steady.mp4")
+                subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", f"testsrc=s=64x64:r={rate}:d=3",
+                                "-pix_fmt", "yuv420p", clip], check=True, capture_output=True)
+                res = self.invoke("video.timeline.split@1", "video", clip, {"segment_seconds": 1})
+                self.assertEqual(res["result"]["outputs"]["archive"]["props"]["count"], 3)
+
     def test_scene_cuts_stay_relative_to_first_frame_across_resolution_changes(self):
         clip = os.path.join(self.tmp, "changing resolution.mp4")
         for width, background, flash in ((64, "black", "white"), (128, "black", "white"), (96, "white", "black")):
@@ -527,6 +548,78 @@ class FFmpegAdapterTests(unittest.TestCase):
                 pixels = subprocess.check_output([FFMPEG, "-v", "error", "-ss", "1.5", "-i", video,
                                                   "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
                 self.assertGreater(max(pixels), 200)
+
+    def captions(self, text, ext="srt"):
+        """The words burnt into a video for this subtitle file, as [(start, end, words)]."""
+        path = os.path.join(self.tmp, f"captions.{ext}")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import adapter; "
+                "print(json.dumps([[s, e, ' '.join(w for w, _, _ in adapter._timed_words(s, e, t))] "
+                "for s, e, t in adapter._parse_subtitles(sys.argv[2], keep_tags=True)]))")
+        return json.loads(subprocess.check_output([sys.executable, "-X", "utf8", "-c", code, os.path.dirname(ADAPTER), path]))
+
+    def test_captions_start_at_their_times_however_they_are_separated(self):
+        first, second = "00:00:01,000 --> 00:00:02,000", "00:00:03,000 --> 00:00:04,000"
+        want = [[1.0, 2.0, "Hello"], [3.0, 4.0, "World"]]
+        for name, text in (
+            ("blank line", f"1\n{first}\nHello\n\n2\n{second}\nWorld\n"),
+            ("line of spaces", f"1\r\n{first}\r\nHello\r\n \r\n2\r\n{second}\r\nWorld\r\n"),
+            ("nothing between", f"1\n{first}\nHello\n2\n{second}\nWorld\n"),
+            ("no numbers", f"{first}\nHello\n{second}\nWorld"),
+            ("header right above", f"WEBVTT\n{first}\nHello\n\n{second}\nWorld\n"),
+            ("times in a note", f"WEBVTT\n\nNOTE was {first}\nold\n\n{first}\nHello\n\n{second} align:start\nWorld\n"),
+            ("multiline note", f"WEBVTT\n\nNOTE\n{first}\nold\n\n{first}\nHello\n\n{second}\nWorld\n"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.captions(text), want)
+        self.assertEqual(self.captions(f"1\n{first}\n1984\n\n2\n{second}\n2 + 2\n"),
+                         [[1.0, 2.0, "1984"], [3.0, 4.0, "2 + 2"]])       # numbers that are the caption stay
+
+        self.assertEqual(self.captions(f"{first}\n2026\n{second}\nWorld"), [[1.0, 2.0, "2026"], [3.0, 4.0, "World"]])
+
+    def test_captions_lose_their_styling_but_not_their_words(self):
+        for written, shown in (("{\\an8}Up <i>here</i>", "Up here"), ("I <3 you and 5 > 4", "I <3 you and 5 > 4"),
+                               ("<v Bob><b>Hi</b> {all}", "Hi {all}"), ("Now <00:00:01.500><c>then</c>", "Now then")):
+            with self.subTest(written):
+                self.assertEqual(self.captions(f"1\n00:00:01,000 --> 00:00:02,000\n{written}\n"), [[1.0, 2.0, shown]])
+
+    def test_a_broken_caption_time_is_named(self):
+        path = os.path.join(self.tmp, "broken.srt")
+        for timing in ("00:00:01,000 -->", "00:00:01,000 --> 00:broken"):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"1\n{timing}\nHello\n")
+            res = self.run_with("video.subtitle.burn-in@1", {"video": self.video, "subtitle": path})
+            self.assertIn(f"could not read the caption times '{timing}'", res["error"]["message"])
+
+    def test_ass_captions_can_be_burnt_in(self):
+        blank, ass = os.path.join(self.tmp, "night.mp4"), os.path.join(self.tmp, "lines.ass")
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", "color=black:s=160x120:d=3", blank], check=True, capture_output=True)
+        with open(ass, "w", encoding="utf-8") as f:
+            f.write("[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\n"
+                    "Style: Default,Arial,20\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+                    "Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an8}Hello, you\n"
+                    "Dialogue: 0,0:00:02.40,0:00:02.90,Default,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}\n")
+        res = self.run_with("video.subtitle.burn-in@1", {"video": blank, "subtitle": ass})
+        video = res["result"]["outputs"]["video"]["path"]
+        self.assertLess(max(map(max, self.frame(video, 0.4))), 60)
+        self.assertGreater(max(map(max, self.frame(video, 1.5))), 200)
+        self.assertLess(max(map(max, self.frame(video, 2.6))), 60)       # a drawing is not read out as letters
+
+    def test_frames_of_another_shape_are_not_stretched(self):
+        archive = os.path.join(self.tmp, "shapes.zip")
+        with zipfile.ZipFile(archive, "w") as zf:
+            for name, size in (("1.png", "120x60"), ("2.png", "60x120"), ("3.png", "120x60")):
+                path = os.path.join(self.tmp, name)
+                subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", f"color=white:s={size}", "-frames:v", "1", path],
+                               check=True, capture_output=True)
+                zf.write(path, name)
+        video = self.invoke("video.frames.assemble@1", "frames", archive, {"fps": 1})["result"]["outputs"]["video"]
+        self.assertEqual((video["props"]["width"], video["props"]["height"], video["props"]["duration"]), (120, 60, 3.0))
+        for at, edge in ((0, 255), (1, 0), (2, 255)):       # the tall one stands in the middle, 30 wide
+            row = self.frame(video["path"], at)[30 * 120:31 * 120]
+            self.assertAlmostEqual(row[10][0], edge, delta=8)
+            self.assertAlmostEqual(row[60][0], 255, delta=8)
 
     def test_text_overlay_refuses_characters_the_font_lacks(self):
         res = self.invoke("video.composite.text-overlay@1", "video", self.video, {"text": "Caf\u00e9\n\u00a35 \U000f0000"})
