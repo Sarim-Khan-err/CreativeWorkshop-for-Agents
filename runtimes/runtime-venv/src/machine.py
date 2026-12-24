@@ -20,6 +20,7 @@ import json
 import os
 import platform
 import posixpath
+import re
 import shutil
 import signal
 import stat
@@ -403,16 +404,24 @@ class Session:
     def _reply(self):
         """The provider's reply, or None if it stopped. Libraries sometimes print to the same stream: that goes to the log."""
         for line in self.process.stdout:
-            start = max(line.find('{"jsonrpc"'), 0)     # a message without a line break ends where the reply starts
-            try:
-                reply = json.loads(line[start:])
-            except ValueError:
-                reply = None
-            found = isinstance(reply, dict) and ("result" in reply or "error" in reply)
-            self.log.write(line[:start] if found else line)
-            self.log.flush()
-            if found:
+            # A diagnostic may end without a newline. The reply can start with any field.
+            for match in re.finditer(r'\{\s*"(?:jsonrpc|id|result|error)"\s*:', line):
+                try:
+                    reply = json.loads(line[match.start():])
+                except ValueError:
+                    continue
+                if (reply.get("jsonrpc") != "2.0" or type(reply.get("id")) is not int
+                        or reply["id"] != self.next_id or ("result" in reply) == ("error" in reply)):
+                    continue
+                if "error" in reply and not (isinstance(reply["error"], dict)
+                                              and isinstance(reply["error"].get("message"), str)):
+                    continue
+                if match.start():
+                    self.log.write(line[:match.start()])
+                    self.log.flush()
                 return reply
+            self.log.write(line)
+            self.log.flush()
         return None
 
     def call(self, method, params=None):

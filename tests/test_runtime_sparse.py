@@ -194,6 +194,16 @@ class SparseSourceTests(unittest.TestCase):
         with open(os.path.join(self.state_dir, "logs", "chatty.log"), encoding="utf-8") as f:
             self.assertIn("MuPDF error: syntax error: invalid key in dict\n", f.read())
 
+    def test_only_the_current_json_rpc_response_counts(self):
+        for stray in ('{"error":"warning"}\n', '{"result":false}\n',
+                      '{"jsonrpc":"2.0","id":2,"result":0}\n',
+                      '{"jsonrpc":"2.0","id":true,"result":0}\n',
+                      '{"jsonrpc":"2.0","id":1,"error":"warning"}\n'):
+            with self.subTest(stray=stray):
+                self.assertEqual(self.answer_after(stray), {"value": 42})
+        reordered = '{ "id": 1, "result": {"value": 42}, "jsonrpc": "2.0"}\n'
+        self.assertEqual(self.answer_after("progress {1/2} ", reply=reordered), {"value": 42})
+
     def test_errors_still_arrive_after_a_printed_message(self):
         reply = '{"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "bad input"}}\n'
         with self.assertRaisesRegex(RuntimeError, "bad input"):
