@@ -609,9 +609,9 @@ def video_effects_fade(inp, s, out_dir):
     return {"video": _video_out(out, "mp4")}
 
 
-def _run_with_pictures(args, pictures):
+def _run_with_pictures(args, pictures, out_dir):
     """Stream masks until the encoder finishes. Propagate failures while building a mask."""
-    with tempfile.TemporaryFile() as log:
+    with tempfile.TemporaryFile(dir=out_dir) as log:
         proc = subprocess.Popen([FFMPEG, "-loglevel", "error", "-y", "-nostdin"] + _even_frame(args), stdin=subprocess.PIPE,
                                 stdout=subprocess.DEVNULL, stderr=log)
         try:
@@ -658,8 +658,10 @@ def _area_tracks(path):
                 track.append(tuple(box))
             if track:
                 tracks.append(sorted(track))
+        if tracks and len(tracks) != len(areas):
+            raise ValueError("an area is missing all its boxes")
         return tracks
-    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         raise Stop("video.no-areas-given", "hiding areas needs a non-negative time and a positive size for each box",
                    "give it the result of video.analyze.track-faces as areas, or a file such as "
                    '{"areas": [{"boxes": [[time, x, y, width, height]]}]} with seconds and fractions of the picture') from None
@@ -699,10 +701,16 @@ def video_effects_hide_areas(inp, s, out_dir, areas):
              r"metadata=mode=print:key=lavfi.bbox.w:file='pipe\:2',nullsink;"
              "[seen][patch]overlay=shortest=1[v]")
     out = os.path.join(out_dir, "video.mp4")
-    _run_with_pictures(["-i", inp, "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{size[0]}x{size[1]}", "-r", str(rate), "-i", "pipe:0",
-                        "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"] + _video_encode_args(crf=19) + [out],
-                       hiding.masks(tracks, size, rate, grow, float(s.get("linger", 0.3)), s.get("shape", "box") == "oval",
-                                    frame_duration=1 / (info["fps"] or rate)))
+    # An encoder can finish before we discover no mask reached a frame.
+    # Only publish the result after the visibility check succeeds.
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        staged = os.path.join(work, "masked.mp4")
+        args = ["-i", inp, "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{size[0]}x{size[1]}", "-r", str(rate),
+                "-i", "pipe:0", "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"]
+        masks = hiding.masks(tracks, size, rate, grow, float(s.get("linger", 0.3)), s.get("shape", "box") == "oval",
+                             frame_duration=1 / (info["fps"] or rate))
+        _run_with_pictures(args + _video_encode_args(crf=19) + [staged], masks, work)
+        os.replace(staged, out)
     return {"video": _video_out(out, "mp4")}
 
 

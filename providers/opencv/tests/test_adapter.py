@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADAPTER = os.path.join(os.path.dirname(HERE), "src", "adapter.py")
@@ -70,7 +70,7 @@ class Joining(unittest.TestCase):
     def test_brief_sightings_are_available_without_changing_the_camera_tracks(self):
         steady, brief = (0.1, 0.2, 0.1, 0.2), (0.7, 0.2, 0.1, 0.2)
         seen = [(0, [steady]), (0.1, [steady, brief]), (0.2, [steady, brief]), (0.3, [steady])]
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(adapter, "look", return_value=(seen, SIZE, 0.4)):
+        with tempfile.TemporaryDirectory() as folder, patch.object(adapter, "look", return_value=(seen, SIZE, 0.4)):
             output = adapter.track_faces("input.mp4", {}, folder)["faces"]
             with open(output["path"], encoding="utf-8") as f:
                 data = json.load(f)

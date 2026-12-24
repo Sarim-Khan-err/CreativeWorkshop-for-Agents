@@ -133,7 +133,11 @@ class FFmpegAdapterTests(unittest.TestCase):
     def test_describe_reports_bindings(self):
         res = self.call({"method": "describe"})[0]["result"]
         self.assertEqual(res["provider"], "ffmpeg")
-        self.assertEqual(len(res["bindings"]), 64)
+        # Compare actual names so that adding another binding cannot mask a missing one.
+        manifest = os.path.join(os.path.dirname(os.path.dirname(ADAPTER)), "machine.yaml")
+        with open(manifest, encoding="utf-8") as f:
+            bindings = [line[4:].strip() for line in f if line.startswith("  - ") and "@" in line]
+        self.assertCountEqual(res["bindings"], bindings)
         self.assertIn("video.analyze.detect-scenes@1", res["bindings"])
 
     def test_frames_in_different_formats_all_reach_the_video(self):
@@ -1243,7 +1247,8 @@ class HideAreasTests(unittest.TestCase):
                         "-pix_fmt", "yuv420p", *extra, path], check=True, capture_output=True)
 
     def hide(self, tracks, settings=None, video=None, key="faces", brief=None):
-        areas = os.path.join(tempfile.mkdtemp(dir=self.tmp), "areas.json")
+        self.output_dir = tempfile.mkdtemp(dir=self.tmp)
+        areas = os.path.join(self.output_dir, "areas.json")
         with open(areas, "w", encoding="utf-8") as f:
             data = {key: [{"boxes": boxes} for boxes in tracks]}
             if brief:
@@ -1313,12 +1318,29 @@ class HideAreasTests(unittest.TestCase):
             self.assertEqual(first[81 * 320 + round(x * 320)], 255)
         self.assertEqual(first[10], 0)
 
+    def test_linger_covers_growth_before_and_after_sightings(self):
+        growing = [(0, 0.45, 0.45, 0.10, 0.10), (2/30, 0.415, 0.415, 0.17, 0.17)]
+        shrinking = [(2/3 - t, x, y, w, h) for t, x, y, w, h in reversed(growing)]
+        for track in (growing, shrinking):
+            with self.subTest(track=track):
+                masks = areas.masks([track], (320, 180), 30, 0.3, 0.3, True, 1/30)
+                for _ in range(11):
+                    mask = next(masks)
+                # At 1/3 s the projected face spans x=88..232 across the centre row.
+                for x in (95, 160, 220):
+                    self.assertEqual(mask[90 * 320 + x], 255)
+
     def test_brief_second_face_is_hidden_alongside_a_steady_face(self):
         steady, brief = (0.1, 0.2, 0.1, 0.2), (0.7, 0.2, 0.1, 0.2)
         frames = self.frames([[[0, *steady], [1.9, *steady]]], {"style": "cover"}, brief=[[1, *brief]])
         for box in (steady, brief):
             self.assertLess(self.contrast(frames[10], *box), 70)
         self.assertGreater(self.contrast(frames[0], *brief), 180)
+
+    def test_a_valid_area_does_not_hide_an_empty_second_track(self):
+        valid = [[0, 0.1, 0.2, 0.1, 0.2]]
+        result = self.hide([valid, []])
+        self.assertEqual(result["error"]["data"]["code"], "video.no-areas-given")
 
     def test_invalid_or_unusable_tracks_do_not_export_a_clean_copy(self):
         for box in ((0, 0, 0, 0, 0.2), (0, 0, 0, 0.2, -0.1), (-1, 0, 0, 0.1, 0.1),
@@ -1331,6 +1353,7 @@ class HideAreasTests(unittest.TestCase):
         self.make(source, "-vf", "trim=duration=0.5")
         result = self.hide([[[1.4, 0.1, 0.2, 0.1, 0.2]]], video=source)
         self.assertEqual(result["error"]["data"]["code"], "video.nothing-to-hide")
+        self.assertEqual(os.listdir(self.output_dir), ["areas.json"])
 
     def test_hiding_a_single_moment_covers_the_picture_on_screen(self):
         area = (0.4, 0.3, 0.15, 0.2)

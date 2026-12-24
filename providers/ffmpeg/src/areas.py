@@ -43,8 +43,9 @@ def _at(track, t, index):
     if 0 < index < len(track):
         return [_between(track[index - 1], track[index], t)]
     seen, near = (track[0], track[1]) if index == 0 else (track[-1], track[-2])
-    x, y = _between(seen, near, t)[:2]
-    return [seen[1:], (x, y, *seen[3:])]
+    x, y, width, height = _between(seen, near, t)
+    # Cover a subject moving closer without shrinking below its last known size.
+    return [seen[1:], (x, y, max(width, seen[3]), max(height, seen[4]))]
 
 
 def _between(a, b, t):
