@@ -8,6 +8,10 @@ types:
     home: image
     interchange: [png, tiff]
     extensions: [png, jpg, jpeg, webp, tif, tiff, bmp, gif, ico, avif]
+  RawImage:
+    home: image           # what a camera's sensor measured, before it is developed into a picture
+    interchange: [dng]
+    extensions: [dng, cr2, cr3, crw, nef, nrw, arw, sr2, raf, orf, rw2, rwl, pef, srw, dcr, kdc]
   LayeredImage:
     home: image           # a picture kept as named layers, such as a character split into parts
     interchange: [psd]

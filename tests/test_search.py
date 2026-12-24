@@ -14,6 +14,8 @@ from compose import compose  # noqa: E402
 FIRST = {
     "resize image": "image.geometry.resize",
     "resize a photo": "image.geometry.resize",
+    "convert nef to png": "image.format.develop-raw",
+    "develop raw photo": "image.format.develop-raw",
     "make image smaller": ("image.geometry.resize", "image.compress.optimize", "image.compress.lossy",
                            "image.web.hero-compress", "image.compress.web-budget"),
     "merge pdfs": "document.pdf.merge",

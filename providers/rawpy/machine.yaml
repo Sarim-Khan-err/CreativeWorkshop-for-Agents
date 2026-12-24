@@ -1,0 +1,28 @@
+machine: rawpy
+kind: provider
+implements: provider-protocol@1
+summary: LibRaw, which reads the RAW photos of most cameras, through its Python binding.
+
+upstream:
+  repo: https://github.com/letmaik/rawpy
+  package: pypi:rawpy
+  version: "0.28.0"
+  license: MIT
+  forms: [library]
+integration: library
+
+runtime:
+  type: venv
+  python: "3.13"
+  requirements: requirements.txt
+  network: none
+entry: src/adapter.py
+fusable: false
+
+bindings:
+  - image.format.develop-raw@1
+
+version: 0.1.0
+status: experimental
+license: Apache-2.0
+maintainers: []

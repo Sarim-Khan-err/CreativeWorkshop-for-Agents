@@ -1,0 +1,13 @@
+capability: image.format.develop-raw
+version: 1.0.0
+summary: Develop a camera RAW photo (CR3, NEF, ARW, RAF, DNG and more) into a PNG that is as bright as the picture the camera showed.
+inputs:
+  image: { type: RawImage, primary: true }
+outputs:
+  image: { type: Image, primary: true }
+settings:
+  white_balance: { type: string, enum: [camera, daylight, auto], default: camera, description: "camera uses what was set when the photo was taken" }
+  tone:          { type: string, enum: [camera, plain], default: camera, description: "camera matches the preview inside the file; plain keeps the light as measured, for editing" }
+  brightness:    { type: number, minimum: -4, maximum: 4, default: 0, description: "lighter or darker, in stops; white stays white" }
+  bits:          { type: integer, enum: [8, 16], default: 8, description: "16 keeps finer steps for editing" }
+deterministic: true

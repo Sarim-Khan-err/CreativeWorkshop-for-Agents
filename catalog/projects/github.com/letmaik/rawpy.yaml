@@ -14,7 +14,7 @@ activity:
   last_push: '2026-12-12'
   latest_release: v0.28.0
   archived: false
-status: triaged
+status: integrated
 selected_for:
 - image.format.develop-raw
 notes: 'image: Python binding to LibRaw, the reference RAW decoder (1000+ cameras); wheels bundle LibRaw,
