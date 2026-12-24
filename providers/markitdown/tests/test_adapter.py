@@ -161,6 +161,64 @@ class TestMarkitdownAdapter(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not UTF-8"):
             self.convert(path, "json")
 
+    def csv(self, data):
+        path = os.path.join(self.tmp.name, "given.csv")
+        with open(path, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return path
+
+    def text(self, path, to):
+        with open(self.convert(path, to), encoding="utf-8", newline="") as f:
+            return f.read()
+
+    def test_reads_a_csv_whatever_separates_its_columns(self):
+        want = [["Name", "Price"], ["Caf\u00e9", "1,50"], ["Tea", "2,00"]]
+        plain = "Name;Price\r\nCaf\u00e9;1,50\r\nTea;2,00\r\n"
+        for name, data in (
+            ("semicolons", plain),
+            ("tabs", plain.replace(";", "\t")),
+            ("commas", 'Name,Price\nCaf\u00e9,"1,50"\nTea,"2,00"\n'),
+            ("named for Excel", "sep=;\r\n" + plain),
+            ("Unicode Text from Excel", plain.replace(";", "\t").encode("utf-16")),
+        ):
+            with self.subTest(name):
+                path = self.csv(data)
+                self.assertEqual(adapter._load_tabular(path)[1], want)
+                self.assertEqual(json.loads(self.text(path, "json"))["rows"][0], {"Name": "Caf\u00e9", "Price": "1,50"})
+                self.assertIn("| Tea | 2,00 |", self.text(path, "md"))
+                self.assertIn("| Tea | 2,00 |", adapter._extract_markdown(path))
+                self.assertEqual(adapter._load_tabular(self.convert(path, "xlsx"))[1], want)
+
+    def test_other_separators_inside_the_text_do_not_split_it(self):
+        for data, want in (
+            ("a,b\nx;y,1\nz,2\n", [["a", "b"], ["x;y", "1"], ["z", "2"]]),
+            ("a;b,c\n1;2,3\n", [["a;b", "c"], ["1;2", "3"]]),
+            ("note\nfirst; second\nthird\n", [["note"], ["first; second"], ["third"]]),
+            ("a,b,c\n1,2\n", [["a", "b", "c"], ["1", "2"]]),
+            ("only\n", [["only"]]),
+            ("", []),
+        ):
+            with self.subTest(data):
+                self.assertEqual(adapter._load_tabular(self.csv(data))[1], want)
+
+    def test_empty_rows_and_missing_cells_in_json(self):
+        rows = json.loads(self.text(self.csv("a,b,\n1,2,3\n\n4\n\n"), "json"))["rows"]
+        self.assertEqual(rows, [{"a": "1", "b": "2", "col_2": "3"}, {"a": "4", "b": None, "col_2": None}])
+
+        path = os.path.join(self.tmp.name, "gaps.xlsx")
+        wb = openpyxl.Workbook()
+        for row in (["a", "b"], [1, None], [None, None], [0, False]):
+            wb.active.append(row)
+        wb.active["A9"].font = openpyxl.styles.Font(bold=True)      # styled but empty, so the sheet reaches row 9
+        wb.save(path)
+        self.assertEqual(json.loads(self.text(path, "json"))["rows"], [{"a": 1, "b": None}, {"a": 0, "b": False}])
+
+    def test_a_line_break_in_a_cell_does_not_break_its_row(self):
+        path = self.csv('a,b\r\n"one\r\ntwo\rthree","x|y\tz"\r\n')
+        self.assertEqual(self.text(path, "md"), "| a | b |\n| --- | --- |\n| one two three | x\\|y\tz |\n")
+        self.assertEqual(self.text(path, "txt"), "a\tb\none two three\tx|y z\n")
+        self.assertEqual(json.loads(self.text(path, "json"))["rows"][0]["a"], "one\r\ntwo\rthree")      # JSON can hold it
+
     def test_reads_utf16_html_without_a_byte_order_mark(self):
         path = os.path.join(self.tmp.name, "wide.html")
         with open(path, "wb") as f:
