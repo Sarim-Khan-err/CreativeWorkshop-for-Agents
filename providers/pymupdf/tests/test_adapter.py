@@ -650,16 +650,16 @@ class FillFormTests(AdapterTestCase):
             doc.save(path)
         return path
 
-    def fill(self, data, form=None):
+    def fill(self, data, form=None, settings=None):
         answers = os.path.join(tempfile.mkdtemp(dir=self.tmp), "answers.json")
         with open(answers, "w", encoding="utf-8") as f:
             f.write(data if isinstance(data, str) else json.dumps(data))
         return self.call({"method": "invoke", "params": {
-            "capability": "document.pdf.fill-form@1", "settings": {}, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "capability": "document.pdf.fill-form@1", "settings": settings or {}, "output_dir": tempfile.mkdtemp(dir=self.tmp),
             "inputs": {"document": {"path": form or self.form()}, "data": {"path": answers}}}})[0]
 
-    def filled(self, data, form=None):
-        res = self.fill(data, form)
+    def filled(self, data, form=None, settings=None):
+        res = self.fill(data, form, settings)
         self.assertNotIn("error", res)
         return res["result"]["outputs"]["document"]
 
@@ -923,6 +923,155 @@ class FillFormTests(AdapterTestCase):
         with fitz.open(out) as doc:
             self.assertEqual(next(doc[0].widgets()).text_fontsize, 12)
         self.assertIn("fit", self.fill({"name": "W" * 200})["error"]["message"])
+
+    def one_field(self, box, turn=0, page_turn=0, value="", **options):
+        """A form with one text field, whose text can be turned the way it is on a landscape page."""
+        path = os.path.join(tempfile.mkdtemp(dir=self.tmp), "one.pdf")
+        with fitz.open() as doc:
+            field = fitz.Widget()
+            field.field_type, field.field_name, field.field_value = fitz.PDF_WIDGET_TYPE_TEXT, "name", value
+            field.rect, field.text_fontsize = fitz.Rect(box), 12
+            for option, setting in options.items():
+                setattr(field, option, setting)
+            page = doc.new_page()
+            page.add_widget(field)
+            doc.xref_set_key(next(page.widgets()).xref, "MK", f"<</R {turn}>>")
+            page.set_rotation(page_turn)
+            doc.save(path)
+        return path
+
+    def picture(self, path, box, turn=0):
+        """The inside of a box, turned back so that its text runs from left to right."""
+        with fitz.open(path) as doc:
+            doc[0].set_rotation(0)
+            pix = doc[0].get_pixmap(dpi=144, clip=fitz.Rect(box), colorspace=fitz.csGRAY)
+        return Image.frombytes("L", (pix.width, pix.height), pix.samples).rotate(-turn, expand=True)
+
+    def test_fill_draws_the_same_text_in_sideways_fields(self):
+        upright, sideways = (50, 100, 250, 122), (50, 100, 72, 300)
+        for text in ("\u0633\u0627\u0631\u0645 \u062e\u0627\u0646", "\u673a\u5bc6", "\u0141ukasz", "Mohammad Sarim Khan"):
+            expected = self.picture(self.filled({"name": text}, self.one_field(upright))["path"], upright)
+            rows = expected.point(lambda v: 255 * (v < 128)).getbbox()
+            self.assertIsNotNone(rows)
+            for turn, page_turn in ((90, 0), (270, 0), (180, 0), (90, 90), (0, 90)):
+                with self.subTest(text=text, turn=turn, page_turn=page_turn):
+                    box = sideways if turn % 180 else upright
+                    out = self.filled({"name": text}, self.one_field(box, turn, page_turn))["path"]
+                    drawn = self.picture(out, box, turn).point(lambda v: 255 * (v < 128)).getbbox()
+                    self.assertIsNotNone(drawn, "nothing shows on the page")
+                    for a, b in zip(drawn, rows):
+                        self.assertLessEqual(abs(a - b), 3)
+
+    def test_fill_marks_the_choice_in_a_sideways_list(self):
+        pictures = []
+        for turn, box in ((0, (50, 100, 150, 140)), (90, (50, 100, 90, 200))):
+            form = self.one_field(box, turn, field_type=fitz.PDF_WIDGET_TYPE_LISTBOX, choice_values=["S", "M", "L", "XL", "XXL"])
+            pictures.append(self.picture(self.filled({"name": "XXL"}, form)["path"], box, turn))
+        for picture in pictures:        # the choice is marked in blue, which is a light grey here
+            marked = picture.crop((120, 0, 190, picture.height)).point(lambda v: 255 * (128 < v < 230)).getbbox()
+            self.assertIsNotNone(marked)
+            self.assertGreater(marked[2] - marked[0], 60)
+        self.assertLess(sum(a != b for a, b in zip(*(p.tobytes() for p in pictures))) / len(pictures[0].tobytes()), 0.05)
+
+    def test_fill_shows_long_answers_whole_in_a_field_with_several_lines(self):
+        for size in (12, 0):
+            for turn, box in ((0, (50, 100, 250, 160)), (90, (50, 100, 110, 300))):
+                form = self.one_field(box, turn, field_flags=fitz.PDF_TX_FIELD_IS_MULTILINE, text_fontsize=size)
+                for text in (" ".join(f"word{n}" for n in range(45)), "one\ntwo\nthree\nfour\nfive\nsix", "W" * 25,
+                             "\u0645\u062d\u0645\u062f \u0635\u0627\u0631\u0645 " * 15, "\u673a\u5bc6" * 12, "\u0141\u00f3d\u017a " * 40):
+                    with self.subTest(size=size, turn=turn, text=text[:8]):
+                        out = self.filled({"name": text}, form)["path"]
+                        with fitz.open(out) as doc:
+                            field = next(doc[0].widgets())
+                            self.assertEqual((field.field_value, field.text_fontsize), (text, size))
+                        image = self.picture(out, box, turn).point(lambda v: 255 * (v < 200))
+                        left, top, right, bottom = image.getbbox()
+                        # text that reaches the edge of the drawing area, 1 point inside the box, has been cut
+                        self.assertGreater(min(left, top), 2)
+                        self.assertLess(right, image.width - 2)
+                        self.assertLess(bottom, image.height - 2)
+
+    def test_fill_refuses_answers_that_cannot_be_shown_whole(self):
+        several = self.one_field((50, 100, 250, 160), field_flags=fitz.PDF_TX_FIELD_IS_MULTILINE)
+        for form, text in ((several, "word " * 900), (several, "W" * 200), (several, "\u0645\u062d\u0645\u062f " * 900),
+                           (several, "\u673a\u5bc6" * 60), (several, "a\n" * 60), (self.one_field((50, 100, 250, 120)), "\u673a\u5bc6" * 60)):
+            with self.subTest(text=text[:8]):
+                self.assertIn("cannot fit", self.fill({"name": text}, form)["error"]["message"])
+
+    def test_fill_keeps_an_answer_with_room_at_its_own_size(self):
+        box = (50, 100, 250, 160)
+        out = self.filled({"name": "one\ntwo\nthree"}, self.one_field(box, field_flags=fitz.PDF_TX_FIELD_IS_MULTILINE))["path"]
+        with fitz.open(out) as doc:
+            look = int(doc.xref_get_key(next(doc[0].widgets()).xref, "AP/N")[1].split()[0])
+            self.assertIn(b" 12 Tf", doc.xref_stream(look))
+
+    def test_fill_never_writes_a_password_into_the_file(self):
+        box, secret = (50, 100, 250, 120), 1 << 13
+        message = self.fill({"name": "hunter2"}, self.one_field(box, field_flags=secret))["error"]["message"]
+        self.assertIn("password", message)
+        self.assertNotIn("hunter2", message)
+        # an exported form carries its empty password field along
+        self.assertEqual(self.filled({"name": ""}, self.one_field(box, field_flags=secret))["props"]["filled"], 0)
+
+    def totals_form(self, formulas, flags=0, stream=False):
+        path = os.path.join(tempfile.mkdtemp(dir=self.tmp), "totals.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            for n, (name, value) in enumerate({"price.a": "60", "price.b": "40", "note": "", **dict.fromkeys(formulas, "100")}.items()):
+                field = fitz.Widget()
+                field.field_type, field.field_name, field.field_value = fitz.PDF_WIDGET_TYPE_TEXT, name, value
+                field.rect, field.script_calc = fitz.Rect(50, 50 + 30 * n, 250, 70 + 30 * n), formulas.get(name)
+                field.field_flags = flags if name in formulas else 0
+                page.add_widget(field)
+                if stream and name in formulas:
+                    xref = doc.get_new_xref()
+                    doc.update_object(xref, "<<>>")
+                    doc.update_stream(xref, formulas[name].encode(), new=True)
+                    doc.xref_set_key(list(page.widgets())[-1].xref, "AA/C", f"<</S/JavaScript/JS {xref} 0 R>>")
+            doc.save(path)
+        return path
+
+    SUM = 'AFSimple_Calculate("SUM", new Array ("price.a", "price.b"));'
+
+    def test_fill_does_not_leave_a_total_out_of_date(self):
+        for formula in (self.SUM, 'AFSimple_Calculate("SUM", "price.a, price.b");', 'AFSimple_Calculate("SUM", ["price"]);',
+                        '/** BVCALC **/event.value=AFMakeNumber(getField("price.a").value)-AFMakeNumber(getField("price.b").value)',
+                        "addEverything();", 'event.value = this.getField("price." + "b").value;', "var f = this.getField; event.value = f('price.b').value;"):
+            for stream in (False, True):
+                with self.subTest(formula=formula, stream=stream):
+                    form = self.totals_form({"total": formula}, stream=stream)
+                    for answers in ({"price.b": 500}, {"price.b": 500, "total": "100"}):
+                        self.assertIn("'total'", self.fill(answers, form)["error"]["message"])
+                    stored = self.stored(self.filled({"price.b": 500, "total": 560}, form)["path"])
+                    self.assertEqual((stored["price.b"], stored["total"]), ("500", "560"))
+
+    def test_fill_leaves_totals_that_the_answers_do_not_touch(self):
+        form = self.totals_form({"total": self.SUM, "other": 'event.value = this.getField("price.a").value * 2;'})
+        self.assertEqual(self.stored(self.filled({"note": "hello"}, form)["path"])["total"], "100")
+        self.assertEqual(self.filled({"price.b": 40, "total": 100}, form)["props"]["filled"], 2)     # nothing changes
+        self.assertEqual(self.stored(self.filled({"price.b": 5, "total": 65}, form)["path"])["other"], "100")
+
+    def test_fill_follows_totals_of_totals(self):
+        form = self.totals_form({"grand": 'AFSimple_Calculate("SUM", new Array ("total"));', "total": self.SUM})
+        message = self.fill({"price.b": 500, "total": 560}, form)["error"]["message"]
+        self.assertIn("'grand'", message)
+        self.assertNotIn("'total'", message)
+        self.assertIn("'grand', 'total'", self.fill({"price.b": 500}, form)["error"]["message"])
+
+    def test_fill_accepts_a_read_only_total_but_no_other_read_only_field(self):
+        form = self.totals_form({"total": self.SUM}, flags=fitz.PDF_FIELD_IS_READ_ONLY)
+        out = self.filled({"price.b": 500, "total": 560}, form)["path"]
+        self.assertEqual(self.stored(out)["total"], "560")
+        with fitz.open(out) as doc:
+            total = [w for w in doc[0].widgets() if w.field_name == "total"][0]
+            self.assertEqual(total.field_flags & fitz.PDF_FIELD_IS_READ_ONLY, fitz.PDF_FIELD_IS_READ_ONLY)
+            self.assertIn("AFSimple_Calculate", total.script_calc)
+
+    def test_fill_can_leave_totals_and_says_which(self):
+        out = self.filled({"price.b": 500}, self.totals_form({"total": self.SUM}), {"totals": "leave"})
+        self.assertEqual(out["props"]["totals_not_updated"], ["total"])
+        self.assertEqual(self.stored(out["path"])["total"], "100")
+        self.assertNotIn("totals_not_updated", self.filled({"name": "x"})["props"])
 
     def test_fill_accepts_an_edited_read_form_result(self):
         fields = {"forms": [{

@@ -688,6 +688,12 @@ def _look(doc, field):
     return int(value.split()[0]) if kind == "xref" else 0
 
 
+def _size(doc, field):
+    """The width and height the text runs in. On the page the two are swapped when the field is turned sideways."""
+    left, bottom, right, top = map(float, re.findall(r"-?[\d.]+", doc.xref_get_key(_look(doc, field), "BBox")[1]))
+    return right - left, top - bottom
+
+
 def _by_fallback(doc, field):
     """Whether MuPDF had to fetch another font for some letters, which it lays out in its own way."""
     return b"\n1 0 0 -1 " in doc.xref_stream(_look(doc, field))
@@ -700,20 +706,53 @@ def _keep_style(doc, field, flags, size):
     doc.xref_set_key(field.xref, "DA", fitz.get_pdf_str(re.sub(r"\S+ Tf", f"{size:g} Tf", style)))
 
 
+def _spills(doc, field):
+    """Whether some of the drawn text falls outside the field, where readers cut it off without a word."""
+    width, height = _size(doc, field)
+    deep = 0.45 if _by_fallback(doc, field) else 0.22       # how far letters reach below their line, as a part of the size
+    with fitz.open() as scratch:        # on a page of its own the text is upright, and nothing is cut off
+        page = scratch.new_page()
+        pdf = fitz._as_pdf_document(scratch)
+        look = mupdf.pdf_graft_object(pdf, mupdf.pdf_new_indirect(fitz._as_pdf_document(doc), _look(doc, field), 0))
+        mupdf.pdf_dict_dels(look, "Matrix")
+        scratch.xref_set_key(page.xref, "Resources", f"<</XObject<</Look {mupdf.pdf_to_num(look)} 0 R>>>>")
+        contents = scratch.get_new_xref()
+        scratch.update_object(contents, "<<>>")
+        scratch.update_stream(contents, b"/Look Do", new=True)
+        scratch.xref_set_key(page.xref, "Contents", f"{contents} 0 R")
+        for span in scratch[0].get_texttrace():
+            for code, _, (x, y), box in span["chars"]:
+                if not chr(code).isspace() and (min(x, box[0]) < 1 or max(x, box[2]) > width - 1
+                                                or page.rect.height - y < 1 + deep * span["size"]):
+                    return True
+    return False
+
+
+def _shrink_to_fit(doc, field):
+    while _spills(doc, field):
+        if field.text_fontsize and field.text_fontsize <= 4:
+            raise ValueError(f"the answer for {field.field_name!r} cannot fit. Use shorter text, or more lines if the field allows them")
+        field.text_fontsize = max(4, (field.text_fontsize or 12) * 0.9)
+        field.update()
+
+
 def _draw_text(doc, field, value):
     """With a fallback font MuPDF draws one line too low, or at size 0, but it lays out several lines well."""
     field.field_value = value
     field.update()
-    flags, size, height = field.field_flags, field.text_fontsize, field.rect.height
+    flags, size, (width, height) = field.field_flags, field.text_fontsize, _size(doc, field)
     several, fallback = flags & fitz.PDF_TX_FIELD_IS_MULTILINE, _by_fallback(doc, field)
     if value.encode("cp1252", "ignore").decode("cp1252") == value:
-        if not several and value:
+        if several:
+            _shrink_to_fit(doc, field)
+            _keep_style(doc, field, flags, size)
+        elif value:
             # Leave room for the inset on both sides. Restore the original style for subsequent typing.
             try:
-                width = fitz.get_text_length(value, fontname=field.text_font or "Helv", fontsize=1)
+                length = fitz.get_text_length(value, fontname=field.text_font or "Helv", fontsize=1)
             except ValueError:  # a custom font has no built-in metrics
-                width = fitz.get_text_length(value, fontsize=1)
-            fit = min((field.rect.width - 4) / max(width, 1), (height - 2.5) / 1.35)
+                length = fitz.get_text_length(value, fontsize=1)
+            fit = min((width - 4) / max(length, 1), (height - 2.5) / 1.35)
             if fit < min(4, size or 4):
                 raise ValueError(f"the answer for {field.field_name!r} cannot fit. Use shorter text")
             if size and fit < size:
@@ -721,14 +760,14 @@ def _draw_text(doc, field, value):
                 field.update()
                 _keep_style(doc, field, flags, size)
         return
-    if several and (size or not fallback):
-        return
     # letters reach about 0.9 of the size above the line they stand on and 0.45 below it
     field.text_fontsize = size or 12 if several else max(4, min(size or 12, (height - 2.5) / 1.35))
     if fallback:
         field.field_flags = flags | fitz.PDF_TX_FIELD_IS_MULTILINE
     field.update()
-    if fallback and not several:
+    if several or not fallback:
+        _shrink_to_fit(doc, field)
+    else:
         while len(set(re.findall(rb"1 0 0 -1 \S+ (\S+) Tm", doc.xref_stream(_look(doc, field))))) > 1:
             if field.text_fontsize <= 4:
                 raise ValueError(f"the answer for {field.field_name!r} cannot fit. Use shorter text")
@@ -744,11 +783,12 @@ def _draw_text(doc, field, value):
 
 def _draw_list(doc, field, rows, values):
     """MuPDF draws a list from its first row and marks nothing, so draw the part with the choice and mark it."""
-    choices, height, size, flags = field.choice_values, field.rect.height, field.text_fontsize, field.field_flags
+    choices, size, flags = field.choice_values, field.text_fontsize, field.field_flags
     options = doc.xref_get_key(field.xref, "Opt")
     field.field_value = values[0] if values else ""
     field.text_fontsize = size or 12
     field.update()
+    width, height = _size(doc, field)
     step = field.text_fontsize * (1.2 if _by_fallback(doc, field) else 1.116)
     first = max(0, rows[0] - max(1, int((height - 2) / step)) + 1) if rows else 0
     field.choice_values = choices[first:]
@@ -756,7 +796,7 @@ def _draw_list(doc, field, rows, values):
     fallback = _by_fallback(doc, field)
     step = field.text_fontsize * (1.2 if fallback else 1.116)
     top = height - 2 - (0 if fallback else step * 0.25)
-    marks = b"".join(b"%.3f %.3f %.3f %.3f re f\n" % (1, top - step * (row - first + 1), field.rect.width - 2, step) for row in rows)
+    marks = b"".join(b"%.3f %.3f %.3f %.3f re f\n" % (1, top - step * (row - first + 1), width - 2, step) for row in rows)
     look = _look(doc, field)
     doc.update_stream(look, doc.xref_stream(look).replace(b"\nW\nn\n", b"\nW\nn\nq .6 .757 .855 rg\n" + marks + b"Q\n", 1))
     field.choice_values = choices
@@ -766,6 +806,40 @@ def _draw_list(doc, field, rows, values):
     doc.xref_set_key(owner, "V", stored[0] if len(stored) == 1 else f"[{''.join(stored)}]" if stored else "null")
     doc.xref_set_key(owner, "I", f"[{' '.join(map(str, rows))}]" if rows else "null")
     doc.xref_set_key(owner, "TI", str(first))
+
+
+def _formula(doc, field):
+    """The script that works out a field from the others, or None."""
+    for xref in (field.xref, _owner(doc, field)):
+        if doc.xref_get_key(xref, "AA/C")[0] != "null":
+            kind, script = doc.xref_get_key(xref, "AA/C/JS")
+            return doc.xref_stream(int(script.split()[0])).decode("utf-8", "replace") if kind == "xref" else script
+    return None
+
+
+def _uses(formula, changed):
+    """Whether a formula reads one of the changed fields. One that cannot be followed is assumed to."""
+    text = r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+    formula = re.sub(r"/\*.*?\*/", " ", formula, flags=re.S)
+    names = [name[1:-1] for name in re.findall(rf"getField\(\s*{text}\s*\)", formula)]
+    rest = re.sub(rf"getField\(\s*{text}\s*\)", " ", formula)
+    simple = rf"AFSimple_Calculate\(\s*{text}\s*,\s*(?:new\s+Array\s*\(\s*|\[\s*)?({text}(?:\s*,\s*{text})*)\s*[)\]]?\s*\)"
+    for call in re.finditer(simple, rest):
+        for quoted in re.findall(text, call[2]):
+            names += [quoted[1:-1], *(name.strip() for name in quoted[1:-1].split(","))]
+    rest = re.sub(simple, " ", rest)
+    if "\\" in "".join(names) or set(re.findall(r"[^\W\d]\w*|[\"']", rest)) - {"event", "value", "this", "AFMakeNumber", "Number"}:
+        return True
+    return any(field == name or field.startswith(name + ".") for name in names for field in changed)
+
+
+def _outdated(formulas, changed):
+    """The totals that the changed answers make wrong, also through other totals, unless they have a new value too."""
+    reached, before = set(changed), None
+    while before != reached:
+        before = set(reached)
+        reached |= {name for name, formula in formulas.items() if name not in reached and _uses(formula, reached)}
+    return [name for name in formulas if name in reached and name not in changed]
 
 
 def _check_form(doc):
@@ -820,7 +894,11 @@ def pdf_fill_form(inp, s, out_dir, data):
             raise ValueError(f"this form has no field named {', '.join(map(repr, unknown))}. "
                              f"Its fields are: {', '.join(fields)}")
         buttons = (fitz.PDF_WIDGET_TYPE_CHECKBOX, fitz.PDF_WIDGET_TYPE_RADIOBUTTON)
-        filled = 0
+        texts = (fitz.PDF_WIDGET_TYPE_TEXT, fitz.PDF_WIDGET_TYPE_COMBOBOX)
+        formulas = {name: next(filter(None, (_formula(doc, f) for f in group)), None)
+                    for name, group in fields.items() if group[0].field_type in texts}
+        formulas = {name: formula for name, formula in formulas.items() if formula is not None}
+        plan, changed = [], []
         for name, value in answers.items():
             group = fields[name]
             field, rows = group[0], []
@@ -842,10 +920,23 @@ def pdf_fill_form(inp, s, out_dir, data):
                 for copy in group:
                     if copy.text_maxlen and len(value) > copy.text_maxlen:
                         raise ValueError(f"field {name!r} holds {copy.text_maxlen} characters at most, got {len(value)}")
+            if field.field_type == fitz.PDF_WIDGET_TYPE_TEXT and any(f.field_flags & fitz.PDF_TX_FIELD_IS_PASSWORD for f in group):
+                if same:
+                    continue
+                raise ValueError(f"field {name!r} is a password, which anyone could read in the filled PDF. Leave it out")
             if any(f.field_flags & fitz.PDF_FIELD_IS_READ_ONLY for f in group):
                 if same:
                     continue
-                raise ValueError(f"field {name!r} is read-only in this form")
+                if name not in formulas:    # people cannot type in a total, but the form itself changes it
+                    raise ValueError(f"field {name!r} is read-only in this form")
+            plan.append((name, group, rows, value))
+            if not same:
+                changed.append(name)
+        outdated = _outdated(formulas, changed)
+        if outdated and s.get("totals", "check") != "leave":
+            raise ValueError(f"this form works out {', '.join(map(repr, outdated))} from other answers, which is not done here, so "
+                             "the old value would be wrong. Give the new value as well, or set totals to leave")
+        for name, group, rows, value in plan:
             # switch the old button off before the new one on: they share one stored value
             for field in sorted(group, key=lambda f: f.field_type in buttons and _state(f) == value):
                 if field.field_type in buttons:
@@ -863,12 +954,13 @@ def pdf_fill_form(inp, s, out_dir, data):
                     doc.xref_set_key(owner, "I", f"[{rows[0]}]" if rows else "null")
                 else:
                     _draw_text(doc, field, value)
-            filled += 1
         out = os.path.join(out_dir, "document.pdf")
         doc.save(out, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP, no_new_id=True)
         count = len(doc)
-    return {"document": {"path": out, "format": "pdf",
-                         "props": {"format": "pdf", "pages": count, "filled": filled, "bytes": os.path.getsize(out)}}}
+    props = {"format": "pdf", "pages": count, "filled": len(plan), "bytes": os.path.getsize(out)}
+    if outdated:
+        props["totals_not_updated"] = outdated
+    return {"document": {"path": out, "format": "pdf", "props": props}}
 
 
 HANDLERS = {
