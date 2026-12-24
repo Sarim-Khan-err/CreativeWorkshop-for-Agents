@@ -1,0 +1,8 @@
+recipe: image.social.sticker-pack-ready
+version: 1.0.0
+summary: Cut out a subject and save a WebP sticker with a 24-pixel transparent border.
+input: Image
+output: Image
+steps:
+  - image.product.clean-cutout
+  - image.format.convert: { format: webp, quality: 90 }

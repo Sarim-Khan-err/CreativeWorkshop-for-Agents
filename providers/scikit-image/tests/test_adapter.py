@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from PIL import ExifTags, Image, ImageCms, ImageDraw, ImageOps
+from PIL import ExifTags, Image, ImageChops, ImageCms, ImageDraw, ImageOps, ImageStat
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
@@ -137,6 +137,81 @@ class ScikitImageTests(unittest.TestCase):
                 image.save(clear, bits=bits, transparency=key)
                 out = self.invoke("image.analyze.compare@1", {"reference": clear}, plain)
                 self.assertFalse(out["result"]["outputs"]["report"]["props"]["identical"])
+
+    def pictures(self, *jobs):
+        """The result of each (capability, settings, path), all from one run of the tool."""
+        replies = self.call(*({"method": "invoke", "params": {
+            "capability": cap, "settings": settings, "inputs": {"image": {"path": path}},
+            "output_dir": tempfile.mkdtemp(dir=self.tmp)}} for cap, settings, path in jobs))
+        return [Image.open(reply["result"]["outputs"]["image"]["path"]).copy() for reply in replies]
+
+    def cutout(self, hidden, name="cutout.png"):
+        """A yellow disc whose fully transparent surroundings store another colour."""
+        image = Image.new("RGBA", (90, 90), (*hidden, 0))
+        ImageDraw.Draw(image).ellipse((20, 20, 70, 70), fill=(255, 220, 0, 255))
+        path = os.path.join(self.tmp, name)
+        image.save(path)
+        return path
+
+    def test_hidden_colours_do_not_stain_the_edges(self):
+        cases = [("image.geometry.perspective@1", {"corners": "4.3,3;83,6;87,86;2,81"})]
+        cases += [("image.filter.denoise@1", {"method": m, "strength": 0.3}) for m in ("tv", "bilateral", "wavelet", "nl-means")]
+        jobs = [(cap, settings, self.cutout(hidden, f"{hidden[2]}.png"))
+                for cap, settings in cases for hidden in ((0, 0, 0), (0, 0, 255))]
+        for job, result in zip(jobs, self.pictures(*jobs)):
+            with self.subTest(job=job):
+                pixels = result.convert("RGBA").tobytes()
+                seen = [pixels[i:i + 4] for i in range(0, len(pixels), 4) if pixels[i + 3] > 20]
+                self.assertGreater(len(seen), 1000)
+                self.assertGreater(min(p[0] for p in seen), 235)
+                self.assertLess(max(p[2] for p in seen), 20)
+
+    def test_analysis_and_edges_ignore_hidden_colours(self):
+        ghost = Image.new("RGBA", (90, 90), (255, 255, 255, 0))
+        ImageDraw.Draw(ghost).rectangle((20, 20, 60, 60), fill=(0, 0, 0, 0))
+        path = os.path.join(self.tmp, "ghost.png")
+        ghost.save(path)
+        for method in ("canny", "sobel"):
+            with self.subTest(method=method):
+                nothing, black, blue = self.pictures(*(("image.filter.edge-detect@1", {"method": method}, p) for p in (
+                    path, self.cutout((0, 0, 0), "black.png"), self.cutout((0, 0, 255), "blue.png"))))
+                self.assertIsNone(nothing.getbbox())
+                self.assertEqual(black.tobytes(), blue.tobytes())
+                left, top, right, bottom = black.getbbox()      # the outline of the disc itself
+                self.assertTrue(17 <= left <= 21 and 17 <= top <= 21 and 69 <= right <= 73 and 69 <= bottom <= 73)
+        scores = {self.invoke("image.analyze.sharpness@1", {}, self.cutout(hidden))["result"]["outputs"]["report"]
+                  ["props"]["blur_score"] for hidden in ((0, 0, 0), (0, 0, 255), (255, 220, 0))}
+        self.assertEqual(len(scores), 1)
+
+    def test_transparent_gap_has_no_colour_edge(self):
+        image = Image.new("RGBA", (100, 32))
+        image.paste("black", (0, 0, 10, 32))
+        image.paste("white", (90, 0, 100, 32))
+        path = os.path.join(self.tmp, "gap.png")
+        image.save(path)
+        for method in ("sobel", "canny"):
+            with self.subTest(method=method):
+                edges, = self.pictures(("image.filter.edge-detect@1", {"method": method}, path))
+                self.assertIsNone(edges.crop((20, 0, 80, 32)).getbbox())
+                self.assertIsNotNone(edges.crop((5, 0, 15, 32)).getbbox())
+
+    def test_animations_and_pages_are_read_by_their_first_picture(self):
+        with Image.open(IMG) as im:
+            first = im.convert("RGB").resize((72, 48))
+        other = Image.new("RGB", first.size, (255, 0, 0))
+        single = os.path.join(self.tmp, "single.png")
+        first.save(single)
+        want = self.invoke("image.analyze.sharpness@1", {}, single)["result"]["outputs"]["report"]["props"]
+        for ext in ("png", "tiff", "webp", "gif"):
+            with self.subTest(ext=ext):
+                path = os.path.join(self.tmp, f"several.{ext}")
+                options = {"lossless": True} if ext == "webp" else {}
+                first.save(path, save_all=True, append_images=[other, other.rotate(90)], **options)
+                got = self.invoke("image.analyze.sharpness@1", {}, path)["result"]["outputs"]["report"]["props"]
+                self.assertAlmostEqual(got["blur_score"], want["blur_score"], delta=0.05)
+                denoised = self.pictures(("image.filter.denoise@1", {"strength": 0.02}, path))[0].convert("RGB")
+                self.assertEqual(denoised.size, first.size)
+                self.assertLess(max(ImageStat.Stat(ImageChops.difference(denoised, first)).mean), 12)
 
     def test_flat_image_reports_finite_blur_score(self):
         path = os.path.join(self.tmp, "flat.png")

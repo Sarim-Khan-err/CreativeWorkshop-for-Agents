@@ -7,12 +7,14 @@ import os
 import re
 import shutil
 import sys
+import zlib
 from urllib.parse import unquote, unquote_plus
 
 import fitz
 from fitz import mupdf
 
 PROVIDER = "pymupdf"
+fitz.set_messages(stream=sys.stderr)    # MuPDF prints warnings about damaged files, which must not mix with the replies
 
 
 def _parse_rgb(hex_color):
@@ -396,6 +398,70 @@ def pdf_redact(inp, s, out_dir):
                                    "bytes": os.path.getsize(out)}}}
 
 
+def _picture_usage(doc):
+    """Find each picture's lowest displayed resolution and the masks shared by several pictures.
+    Pictures with the same pixel size count as one: telling them apart means decoding every one of them."""
+    pictures, lowest, owners = {}, {}, {}
+    for page in doc:
+        for image in page.get_images(full=True):
+            xref, mask = image[:2]
+            pictures[xref] = image[2:4]
+            if mask:
+                owners.setdefault(mask, set()).add(xref)
+        for info in page.get_image_info():
+            a, b, c, d = info["transform"][:4]
+            across, down = math.hypot(a, b), math.hypot(c, d)
+            if across and down:
+                size = info["width"], info["height"]
+                lowest[size] = min(lowest.get(size, math.inf), 72 * size[0] / across, 72 * size[1] / down)
+    resolutions = {xref: lowest[size] for xref, size in pictures.items() if size in lowest}
+    return resolutions, {mask for mask, refs in owners.items() if len(refs) > 1 or mask in pictures}
+
+
+def _can_shrink(doc, xref):
+    """Leave pictures alone when averaging their pixels would change what they mean: scans in pure black and
+    white, stencils, and pictures where one exact color is see-through or the numbers are read in a special way.
+    Decode may turn a picture into its negative, which is how Photoshop stores print photos."""
+    def key(name):
+        return doc.xref_get_key(xref, name)
+    space = key("ColorSpace")[1]
+    if key("ColorSpace")[0] == "xref":
+        space = doc.xref_object(int(space.split()[0]), compressed=True)
+    usual_range = re.fullmatch(r"null|\[\s*(0(\.0*)? 1(\.0*)?\s*)+\]|\[\s*(1(\.0*)? 0(\.0*)?\s*)+\]", key("Decode")[1])
+    return (key("BitsPerComponent")[1] == "8" and key("ImageMask")[1] != "true" and key("Mask")[0] != "array" and usual_range
+            and re.match(r"/Device(Gray|RGB|CMYK)|\[\s*/ICCBased|\[\s*/Cal(Gray|RGB)", space))
+
+
+def _shrink_picture(doc, xref, scale, quality, shared_masks):
+    """Replace a picture's pixels and nothing else, so the page around it cannot change."""
+    kind, value = doc.xref_get_key(xref, "SMask")
+    mask = int(value.split()[0]) if kind == "xref" else 0
+    if not _can_shrink(doc, xref) or (mask and doc.xref_get_key(mask, "Matte")[0] != "null"):
+        return      # with a matte, the picture and its see-through layer must stay the same size
+    _replace_pixels(doc, xref, scale, lambda picture: picture.tobytes("jpeg", jpg_quality=quality), "/DCTDecode")
+    # A shared mask would be scaled repeatedly, even when its other owner needs full resolution.
+    if mask and mask not in shared_masks and _can_shrink(doc, mask):
+        # JPEG would leave specks around the edges, so the see-through layer is stored exactly.
+        _replace_pixels(doc, mask, scale, lambda picture: zlib.compress(picture.samples, 9), "/FlateDecode")
+
+
+def _replace_pixels(doc, xref, scale, encode, name):
+    try:
+        picture = fitz.Pixmap(doc, xref)
+    except Exception:       # a damaged picture: keep it as it is, like the readers that skip it
+        return
+    if picture.alpha:       # its own transparency would be lost
+        return
+    width, height = (max(1, round(side * scale)) for side in (picture.width, picture.height))
+    data = encode(fitz.Pixmap(picture, width, height, None))
+    if len(data) < len(doc.xref_stream_raw(xref)):
+        doc.update_stream(xref, data, compress=False)
+        # Decode is dropped because the pixels read above already have it applied
+        for key, value in (("Filter", name), ("DecodeParms", "null"), ("Decode", "null"),
+                           ("Width", str(width)), ("Height", str(height))):
+            doc.xref_set_key(xref, key, value)
+
+
 def pdf_compress(inp, s, out_dir):
     dpi = int(s.get("dpi", 144))
     quality = int(s.get("jpeg_quality", 75))
@@ -405,12 +471,13 @@ def pdf_compress(inp, s, out_dir):
     with fitz.open(inp) as doc:
         _require_unlocked(doc)
         page_count = len(doc)
-        if hasattr(doc, "rewrite_images"):
-            try:
-                doc.rewrite_images(dpi_threshold=max(dpi + 18, 72), dpi_target=dpi, quality=quality)
-            except Exception:
-                pass
-        doc.save(out, garbage=4, deflate=deflate, clean=True)
+        resolutions, shared_masks = _picture_usage(doc)
+        for xref, shown in resolutions.items():
+            if xref not in shared_masks and shown > dpi + 18:    # a smaller gain is not worth the lost detail
+                _shrink_picture(doc, xref, dpi / shown, quality, shared_masks)
+        doc.save(out, garbage=4, deflate=deflate)
+    if os.path.getsize(out) > bytes_in:
+        shutil.copyfile(inp, out)
     return {"document": {"path": out, "format": "pdf",
                          "props": {"format": "pdf", "pages": page_count,
                                    "bytes_in": bytes_in, "bytes": os.path.getsize(out)}}}

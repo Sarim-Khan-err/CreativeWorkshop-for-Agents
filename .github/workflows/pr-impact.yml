@@ -1,0 +1,100 @@
+name: PR impact label
+
+# Labels each pull request by what its diff changes, so the leaderboard on oss.imagine.art scores it fairly.
+# Uses pull_request_target to get a write token on fork PRs. It never checks out or runs PR code: it only reads
+# the file list through the API.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-impact-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Classify and label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+        shell: python
+        run: |
+          import json, os, re, urllib.request, urllib.parse
+
+          API = "https://api.github.com"
+          H = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json", "User-Agent": "pr-impact"}
+          repo, pr, title = os.environ["REPO"], os.environ["PR"], os.environ.get("TITLE", "")
+
+          def call(method, path, body=None):
+              req = urllib.request.Request(API + path, headers=H, method=method, data=json.dumps(body).encode() if body is not None else None)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                      return json.loads(raw) if raw else None
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+          def paged(path):
+              out, page = [], 1
+              while True:
+                  chunk = call("GET", f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}") or []
+                  out += chunk
+                  if len(chunk) < 100 or page >= 30:
+                      return out
+                  page += 1
+
+          TIERS = ["impact:trivial", "impact:small", "impact:medium", "impact:large", "impact:bounty", "no-points"]
+
+          # A label a human added wins. The bot never touches it.
+          for ev in paged(f"/repos/{repo}/issues/{pr}/events"):
+              if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") in TIERS:
+                  if (ev.get("actor") or {}).get("type") != "Bot" and not (ev.get("actor") or {}).get("login", "").endswith("[bot]"):
+                      print("A maintainer set the impact label. Leaving it alone.")
+                      raise SystemExit(0)
+
+          CODE = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".sh", ".swift", ".c", ".cc", ".cpp", ".h", ".rb", ".java", ".kt")
+          def is_test(p):
+              p = p.lower()
+              return "/tests/" in "/" + p or "/test/" in "/" + p or re.search(r"(^|/)test_[^/]+$|_test\.[a-z]+$|\.test\.[a-z]+$|\.spec\.[a-z]+$", p) is not None
+          def is_code(p):
+              return p.lower().endswith(CODE)
+
+          files = paged(f"/repos/{repo}/pulls/{pr}/files")
+          code = [f for f in files if is_code(f["filename"]) and not is_test(f["filename"])]
+          tests = [f for f in files if is_code(f["filename"]) and is_test(f["filename"])]
+          code_add = sum(f["additions"] for f in code)
+          churn = sum(f["additions"] + f["deletions"] for f in code)
+          test_add = sum(f["additions"] for f in tests)
+          new_code = [f for f in code if f["status"] == "added"]
+          new_manifest = any(f["status"] == "added" and re.search(r"(^|/)(block\.json|recipe\.json|SKILL\.md)$", f["filename"]) for f in files)
+
+          if title.strip().lower().startswith("revert "):
+              tier, why = "no-points", "revert"
+          elif not code:
+              tier, why = "impact:trivial", "docs or config only"
+          elif churn <= 6 and not tests:
+              tier, why = "impact:trivial", f"tiny code change ({churn} lines)"
+          elif (new_manifest and code_add >= 60 and tests) or (len(new_code) >= 3 and code_add >= 120 and test_add >= 8):
+              tier, why = "impact:large", f"new capability ({len(new_code)} new files, +{code_add} code, +{test_add} tests)"
+          elif churn >= 15 and test_add >= 8:
+              tier, why = "impact:medium", f"fix with tests (+{code_add} code, +{test_add} tests)"
+          else:
+              tier, why = "impact:small", f"code change (+{code_add} code, +{test_add} tests)"
+
+          current = [l["name"] for l in (call("GET", f"/repos/{repo}/issues/{pr}") or {}).get("labels", [])]
+          for old in current:
+              if old in TIERS and old != tier:
+                  call("DELETE", f"/repos/{repo}/issues/{pr}/labels/{urllib.parse.quote(old, safe='')}")
+          if tier not in current:
+              call("POST", f"/repos/{repo}/issues/{pr}/labels", {"labels": [tier]})
+          print(f"{tier}: {why}")

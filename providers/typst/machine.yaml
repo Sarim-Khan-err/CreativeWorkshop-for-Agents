@@ -23,7 +23,7 @@ bindings:
   - document.generate.typeset@1
   - document.generate.from-template@1
 
-version: 0.1.2
+version: 0.1.3
 status: experimental
 license: Apache-2.0
 maintainers: []

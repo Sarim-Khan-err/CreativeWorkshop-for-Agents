@@ -1,14 +1,20 @@
 """piexif provider: read, strip, and write metadata on images, audio files, and PDFs."""
+import base64
+import heapq
 import io
 import json
 import os
 import shutil
 import struct
 import sys
+import tempfile
+import zlib
 
 import fitz
 import mutagen
+import mutagen.apev2
 import piexif
+from mutagen.aiff import AIFFFile
 from mutagen.easyid3 import EasyID3
 from mutagen.id3 import COMM, TCOP, TIT2, TPE1
 from mutagen.wave import RiffFile
@@ -104,6 +110,238 @@ def _require_single_frame(im):
         raise ValueError("metadata edits require a single-frame image to avoid losing frames")
 
 
+def _boxes(f, start, end):
+    """Yield the kind, header, payload and end of each box in this container."""
+    while start < end:
+        if end - start < 8:
+            raise ValueError("truncated video box")
+        f.seek(start)
+        size, kind = struct.unpack(">I4s", f.read(8))
+        body = start + 8
+        if size == 1:
+            if end - body < 8:
+                raise ValueError("truncated extended video box")
+            size, = struct.unpack(">Q", f.read(8))
+            body += 8
+        stop = end if size == 0 else start + size
+        if stop < body or stop > end:
+            raise ValueError("this video's structure is damaged, so its metadata cannot be removed safely")
+        yield kind, start, body, stop
+        start = stop
+
+
+def _blank(f, start, end):
+    f.seek(start)
+    while start < end:
+        start += f.write(bytes(min(1 << 20, end - start)))
+
+
+def _table(f, bounds, code, sizes=False):
+    """Check a sample table's declared count and read a bounded number of rows at once."""
+    start, end = bounds
+    start += 4  # version and flags
+    header = 8 if sizes else 4
+    if end - start < header:
+        raise ValueError("incomplete video sample table")
+    f.seek(start)
+    fixed = struct.unpack(">I", f.read(4))[0] if sizes else 0
+    count, = struct.unpack(">I", f.read(4))
+    start += header
+    row = struct.Struct(">" + code)
+    if end - start != (0 if fixed else count * row.size):
+        raise ValueError("incorrect video sample table length")
+
+    def rows():
+        for i in range(0, count, 4096):
+            f.seek(start + i * row.size)
+            yield from row.iter_unpack(f.read(min(count - i, 4096) * row.size))
+
+    return fixed, count, rows()
+
+
+def _chunks(f, tables):
+    """Map each track's samples to byte ranges without building per-sample lists."""
+    if not {b"stsc", b"stsz"} <= tables.keys() or (b"stco" in tables) == (b"co64" in tables):
+        raise ValueError("missing or ambiguous video sample tables")
+    key = b"co64" if b"co64" in tables else b"stco"
+    _, chunks, offsets = _table(f, tables[key], "Q" if key == b"co64" else "I")
+    fixed, count, sizes = _table(f, tables[b"stsz"], "I", sizes=True)
+    _, _, runs = _table(f, tables[b"stsc"], "III")
+    run = next(runs, None)
+    if not run or run[0] != 1 or not chunks:
+        raise ValueError("missing first video chunk")
+    previous = 0
+    for number, (offset,) in enumerate(offsets, start=1):
+        if run and run[0] == number:
+            _, per_chunk, description = run
+            run = next(runs, None)
+            if not per_chunk or not description or (run and not number < run[0] <= chunks):
+                raise ValueError("invalid video chunk mapping")
+        if per_chunk > count or offset < previous:
+            raise ValueError("inconsistent video samples")
+        count -= per_chunk
+        length = fixed * per_chunk if fixed else sum(next(sizes)[0] for _ in range(per_chunk))
+        previous = offset + length
+        if length:
+            yield offset, previous
+    if count:
+        raise ValueError("incomplete video chunk mapping")
+
+
+def _check_tracks(f, tracks, media):
+    """Before blanking a timed track, make sure no other track uses those bytes."""
+    previous = i = 0
+    for start, end in heapq.merge(*(_chunks(f, track) for track in tracks)):
+        while i < len(media) and start >= media[i][1]:
+            i += 1
+        if start < previous or i == len(media) or start < media[i][0] or end > media[i][1]:
+            raise ValueError("video tracks overlap or point outside the media data")
+        previous = end
+
+
+def _strip_mp4(path):
+    """Blank metadata in place. Offsets to the picture and sound stay valid."""
+    with open(path, "r+b") as f:
+        found, tracks, media = set(), [], []
+        containers = {b"moov": b"", b"trak": b"moov", b"mdia": b"trak", b"minf": b"mdia", b"stbl": b"minf"}
+
+        def visit(start, end, parent, track):
+            for kind, at, body, stop in _boxes(f, start, end):
+                found.add(kind)
+                if kind == b"mdat" and not parent:
+                    media.append((body, stop))
+                elif kind in (b"udta", b"meta") or (kind == b"uuid" and parent in (b"", b"moov", b"trak")):
+                    f.seek(at + 4)
+                    f.write(b"free")
+                    _blank(f, body, stop)
+                elif kind in containers:
+                    if parent != containers[kind]:
+                        raise ValueError("invalid video container structure")
+                    if kind == b"trak":
+                        tracks.append({})
+                        visit(body, stop, kind, tracks[-1])
+                    else:
+                        visit(body, stop, kind, track)
+                elif kind in (b"mvhd", b"tkhd", b"mdhd"):
+                    f.seek(body)
+                    version = f.read(1)
+                    minimum = {b"mvhd": 100, b"tkhd": 84, b"mdhd": 24}[kind]
+                    if version not in (b"\0", b"\1") or stop - body < minimum + (12 if version == b"\1" else 0):
+                        raise ValueError("incomplete video time header")
+                    _blank(f, body + 4, body + (20 if version == b"\1" else 12))
+                elif kind == b"hdlr" and parent == b"mdia":
+                    if stop - body < 24 or "handler" in track:
+                        raise ValueError("invalid video track header")
+                    f.seek(body + 8)
+                    track["handler"] = f.read(4)
+                    _blank(f, body + 24, stop)
+                elif kind in (b"stsz", b"stsc", b"stco", b"co64") and parent == b"stbl":
+                    if kind in track:
+                        raise ValueError("duplicate video sample table")
+                    track[kind] = body, stop
+
+        visit(0, f.seek(0, os.SEEK_END), b"", {})
+        if b"mvhd" not in found or not tracks or any("handler" not in t for t in tracks):
+            raise ValueError("this is not a readable video or audio file")
+        data_tracks = [t for t in tracks if t["handler"] in (b"meta", b"mdta")]
+        if data_tracks:
+            if b"moof" in found or b"mvex" in found:
+                raise ValueError("this video records data such as its location in fragments, which cannot be removed; convert it first")
+            _check_tracks(f, tracks, media)
+            for track in data_tracks:
+                for start, end in _chunks(f, track):
+                    _blank(f, start, end)
+
+
+def _bare_jpeg(data):
+    """Remove APP1, APP13 and comments, including those between progressive scans."""
+    if not data.startswith(b"\xff\xd8"):
+        raise ValueError("invalid embedded JPEG")
+    out, pos, keep = bytearray(), 2, 0
+    while pos < len(data):
+        pos = data.find(b"\xff", pos)
+        if pos < 0 or pos + 1 == len(data):
+            break
+        marker = data[pos + 1]
+        if marker == 0xff:  # fill
+            pos += 1
+            continue
+        if marker == 0xd9:
+            out += data[keep:pos + 2]
+            return bytes(out)
+        if marker in (0, 1) or 0xd0 <= marker <= 0xd7:  # stuffed data and restart markers
+            pos += 2
+            continue
+        length = int.from_bytes(data[pos + 2:pos + 4], "big")
+        end = pos + 2 + length
+        if length < 2 or end > len(data):
+            break
+        if marker in (0xe1, 0xed, 0xfe):
+            out += data[keep:pos]
+            keep = end
+        pos = end
+    raise ValueError("incomplete embedded JPEG")
+
+
+def _clean_pdf_image(image, names):
+    """Undo only the wrappers around a JPEG, then restore them and their decode parameters."""
+    if not any(n in ("DCTDecode", "DCT") for n in names):
+        return
+    if names[-1] not in ("DCTDecode", "DCT"):
+        raise ValueError("unsupported embedded JPEG filter order")
+    data = image.read_raw_bytes()
+    wrappers = []
+    for name in names[:-1]:
+        if name in ("ASCII85Decode", "A85"):
+            data = base64.a85decode(data.strip(), adobe=True)
+            wrappers.append(lambda b: base64.a85encode(b) + b"~>")
+        elif name in ("ASCIIHexDecode", "AHx"):
+            data = bytes.fromhex(data.rstrip().removesuffix(b">").decode("ascii"))
+            wrappers.append(lambda b: b.hex().encode("ascii") + b">")
+        elif name in ("FlateDecode", "Fl"):
+            decoder = zlib.decompressobj()
+            data = decoder.decompress(data, 128 << 20)
+            if not decoder.eof:
+                raise ValueError("incomplete or oversized embedded JPEG")
+            wrappers.append(zlib.compress)
+        else:
+            raise ValueError("unsupported embedded JPEG wrapper")
+    bare = _bare_jpeg(data)
+    if bare != data:
+        for wrap in reversed(wrappers):
+            bare = wrap(bare)
+        image.write(bare, filter=image.Filter, decode_parms=image.get("/DecodeParms"))
+
+
+def _strip_pdf(src, out):
+    """Clear identifying data and keep pictures, annotations and form fields intact."""
+    import pikepdf
+
+    def remove(obj, *keys):
+        for key in keys:
+            if key in obj:
+                del obj[key]
+
+    with pikepdf.open(src) as doc:
+        remove(doc.trailer, "/Info", "/ID")
+        for page in doc.pages:
+            # Give inline photos their own stream, including those inside nested forms.
+            page.externalize_inline_images(min_size=0, shallow=False)
+            for annot in page.obj.get("/Annots", []):
+                if annot.get("/Subtype") != "/Widget":  # /T names a form field
+                    remove(annot, "/T", "/M", "/CreationDate")
+        for obj in doc.objects:
+            if isinstance(obj, (pikepdf.Dictionary, pikepdf.Stream)):
+                remove(obj, "/Metadata", "/PieceInfo")
+                if isinstance(obj, pikepdf.Stream) and obj.get("/Subtype") == "/Image":
+                    filters = obj.get("/Filter")
+                    if filters is not None:
+                        names = list(filters) if isinstance(filters, pikepdf.Array) else [filters]
+                        _clean_pdf_image(obj, [str(name).lstrip("/") for name in names])
+        doc.save(out, deterministic_id=True)
+        return len(doc.pages)
+
+
 def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
     ext = os.path.splitext(src)[1].lower().lstrip(".") or "bin"
     out = os.path.join(out_dir, f"stripped.{ext}")
@@ -112,11 +350,17 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
         with Image.open(src) as im:
             _require_single_frame(im)
             icc = im.info.get("icc_profile") if keep_icc else None
+            # Read this first: Pillow turns a TIFF, and drops its tag, as soon as the pixels load.
+            turned = im.getexif().get(ExifTags.Base.Orientation, 1) >= 5 and (keep_orientation or im.format == "TIFF")
             clean = ImageOps.exif_transpose(im) if keep_orientation else im.copy()
             clean.info = {k: v for k, v in clean.info.items() if k == "transparency"}
             save_kwargs = {}
             if icc:
                 save_kwargs["icc_profile"] = icc
+            if "dpi" in im.info:  # the print size, which identifies nobody
+                save_kwargs["dpi"] = im.info["dpi"][::-1] if turned else im.info["dpi"]
+            if im.format == "TIFF" and im.info.get("compression") in ("tiff_lzw", "tiff_adobe_deflate", "packbits", "group3", "group4"):
+                save_kwargs["compression"] = im.info["compression"]
             # Without these, Pillow re-encodes at its default quality and visibly degrades the image.
             if im.format == "JPEG":
                 save_kwargs["qtables"] = im.quantization
@@ -132,18 +376,20 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
             return out, ext, {"width": clean.width, "height": clean.height, "mode": clean.mode}
 
     if ext == "pdf":
-        doc = fitz.open(src)
-        try:
-            doc.set_metadata({})
-            doc.del_xml_metadata()
-            pages = len(doc)
-            doc.save(out, garbage=3, deflate=True)
-        finally:
-            doc.close()
+        pages = _strip_pdf(src, out)
         return out, "pdf", {"pages": pages}
+
+    if ext in ("mp4", "m4a", "m4v", "mov"):
+        with tempfile.TemporaryDirectory(dir=out_dir) as work:
+            copy = shutil.copyfile(src, os.path.join(work, "video"))
+            _strip_mp4(copy)
+            os.replace(copy, out)
+        return out, ext, {"bytes": os.path.getsize(out)}
 
     if ext in _AUDIO_EXTS:
         shutil.copyfile(src, out)
+        if ext == "mp3":  # an APE tag can hide an older ID3 tag
+            mutagen.apev2.delete(out)
         audio = mutagen.File(out)
         if audio is None:
             raise ValueError("unrecognized audio file")
@@ -151,10 +397,12 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
         if getattr(audio, "pictures", None):  # FLAC keeps artwork outside its tags
             audio.clear_pictures()
             audio.save()
-        if ext == "wav":
+        if ext in ("wav", "aiff"):      # besides ID3: who and what recorded it, comments, XMP
             with open(out, "r+b") as f:
-                for chunk in reversed(RiffFile(f).root.subchunks()):
-                    if chunk.id == "LIST" and chunk.name == "INFO":
+                for chunk in reversed((RiffFile if ext == "wav" else AIFFFile)(f).root.subchunks()):
+                    if (chunk.id.strip().lower() == "id3"
+                            or chunk.id.strip() in ("bext", "iXML", "aXML", "axml", "cart", "_PMX", "NAME", "AUTH", "(c)", "ANNO", "COMT", "APPL")
+                            or (chunk.id == "LIST" and chunk.name == "INFO")):
                         chunk.delete()
         return out, ext, {"bytes": os.path.getsize(out)}
 

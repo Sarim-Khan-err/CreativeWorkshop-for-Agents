@@ -16,6 +16,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -170,6 +171,50 @@ class SparseSourceTests(unittest.TestCase):
             self.assertIsNotNone(session.process.poll())
         finally:
             session.close()
+
+    def answer_after(self, *stray, reply='{"jsonrpc": "2.0", "id": 1, "result": {"value": 42}}\n'):
+        """What the engine makes of a tool that writes other things before its reply."""
+        with open(os.path.join(self.provider_dir, "src", "adapter.py"), "w", encoding="utf-8") as f:
+            f.write(f"import sys\nsys.stdin.readline()\nsys.stdout.write({''.join(stray) + reply!r})\n")
+        provider = {"dir": self.provider_dir, "manifest": {"machine": "chatty", "entry": "src/adapter.py"}}
+        runtime = self.mod.VenvRuntime(self.state_dir)
+        with mock.patch.dict(os.environ, CW_PROVIDER_TIMEOUT="20"), \
+                mock.patch.object(runtime, "ensure", return_value=self.tmp), \
+                mock.patch.object(self.mod, "_python", return_value=sys.executable):
+            session = runtime.session(provider)
+        try:
+            return session.call("describe")
+        finally:
+            session.close()
+
+    def test_messages_a_library_prints_do_not_hide_the_reply(self):
+        for stray in ("MuPDF error: syntax error: invalid key in dict\n\n", "42\n", '{"loss": 0.5}\n', "Loading 100% "):
+            with self.subTest(stray=stray):
+                self.assertEqual(self.answer_after(stray), {"value": 42})
+        with open(os.path.join(self.state_dir, "logs", "chatty.log"), encoding="utf-8") as f:
+            self.assertIn("MuPDF error: syntax error: invalid key in dict\n", f.read())
+
+    def test_only_the_current_json_rpc_response_counts(self):
+        for stray in ('{"error":"warning"}\n', '{"result":false}\n',
+                      '{"jsonrpc":"2.0","id":2,"result":0}\n',
+                      '{"jsonrpc":"2.0","id":true,"result":0}\n',
+                      '{"jsonrpc":"2.0","id":1,"error":"warning"}\n'):
+            with self.subTest(stray=stray):
+                self.assertEqual(self.answer_after(stray), {"value": 42})
+        reordered = '{ "id": 1, "result": {"value": 42}, "jsonrpc": "2.0"}\n'
+        self.assertEqual(self.answer_after("progress {1/2} ", reply=reordered), {"value": 42})
+
+    def test_errors_still_arrive_after_a_printed_message(self):
+        reply = '{"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "bad input"}}\n'
+        with self.assertRaisesRegex(RuntimeError, "bad input"):
+            self.answer_after("warning\n", reply=reply)
+
+    def test_a_tool_that_only_prints_messages_is_reported_as_stopped(self):
+        for reply in ("Killed\n", '{"jsonrpc": "2.0", "id": 1, "resu'):
+            with self.subTest(reply=reply):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.answer_after(reply=reply)
+                self.assertEqual(ctx.exception.error["code"], "runtime.crashed")
 
     def test_next_call_restarts_a_provider_that_crashed_or_timed_out(self):
         path = os.path.join(self.provider_dir, "src", "adapter.py")

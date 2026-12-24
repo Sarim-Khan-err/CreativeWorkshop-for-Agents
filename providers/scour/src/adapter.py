@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 
 from scour import scour as scour_mod
@@ -288,11 +289,18 @@ def _compose(outer, inner):
 
 # Presentation settings that can extend a shape beyond its geometry.
 _STYLE = {"font-size": 16.0, "stroke": "none", "stroke-width": 1.0, "stroke-linejoin": "miter", "stroke-linecap": "butt",
-          "stroke-miterlimit": 4.0, "stroke-dasharray": "none", "vector-effect": "none", "filter": "none"}
+          "stroke-miterlimit": 4.0, "stroke-dasharray": "none", "vector-effect": "none", "filter": "none",
+          "marker-start": "none", "marker-mid": "none", "marker-end": "none", "overflow": "hidden"}
 _LEAST = {"stroke-width": 0, "stroke-miterlimit": 1}
 _UNITS = {"": 1.0, "px": 1.0, "pt": 96 / 72, "pc": 16.0, "in": 96.0, "cm": 96 / 2.54, "mm": 96 / 25.4, "q": 96 / 101.6}
+_STYLE.update({"text-anchor": "start", "letter-spacing": "0", "word-spacing": "0", "text-transform": "none", "direction": "ltr",
+               "writing-mode": "horizontal-tb", "dominant-baseline": "auto", "alignment-baseline": "auto", "baseline-shift": "0",
+               "white-space": "normal"})
+_FONT_SIZES = {"xx-small": 0.6, "x-small": 0.75, "small": 0.89, "medium": 1.0, "large": 1.2, "x-large": 1.5, "xx-large": 2.0,
+               "xxx-large": 3.0}
 
 
+@functools.lru_cache(4096)
 def _length(value, em=16.0, full=100.0):
     """A length in user units, or None if it is not one. ex and ch count as a whole em, which is never too thin."""
     found = re.fullmatch(rf"({_NUM_RE.pattern})(%|[a-z]*)", value.strip().lower())
@@ -305,21 +313,29 @@ def _uncomment(css):
     return re.sub(r"/\*.*?(?:\*/|\Z)", "", css, flags=re.DOTALL)
 
 
+def _font_shorthand(found):
+    """The size in a declaration such as "font: bold 24px/1.2 Arial"."""
+    size = re.search(rf"(?<!\S)({_NUM_RE.pattern}(?:%|[a-z]+)|(?:xx?x?-)?(?:small|large)|medium)(?=[\s/])", found[1].lower())
+    return f"font-size:{size[1]}{'!important' if '!' in found[1] else ''}" if size else ""
+
+
 def _declared(css):
     """The presentation settings in a list of CSS declarations: the plain ones and the !important ones."""
     plain, important = {}, {}
-    for item in _uncomment(css).split(";"):
+    for item in re.sub(r"(?:^|(?<=;))\s*font\s*:([^;]*)", _font_shorthand, _uncomment(css), flags=re.I).split(";"):
         name, _, value = item.partition(":")
         value, bang, _ = value.partition("!")
         name, value = name.strip().lower(), value.strip()
-        if name != "filter" or "(" not in value:  # a URL fragment is a case-sensitive id
+        if name not in ("filter", "marker", "marker-start", "marker-mid", "marker-end") or "(" not in value:  # a URL fragment is a case-sensitive id
             value = value.lower()
         if name in _LEAST and value not in ("initial", "inherit", "unset", "revert", "revert-layer"):
             size = _length(value)
             if size is None or size < _LEAST[name]:  # renderers skip these, so a setting underneath still counts
                 continue
-        if name in _STYLE and value:
-            (important if bang else plain)[name] = value
+        # "marker" is a CSS shorthand for all three; as an XML attribute it means nothing
+        for key in ("marker-start", "marker-mid", "marker-end") if name == "marker" else (name,):
+            if key in _STYLE and value:
+                (important if bang else plain)[key] = value
     return plain, important
 
 
@@ -379,6 +395,14 @@ def _own_style(elem, rules, parents):
     return own
 
 
+def _font_size(value, parent):
+    if value in _FONT_SIZES:
+        return 16 * _FONT_SIZES[value]
+    if value.endswith("rem"):  # relative to the size of the whole page, which depends on where the SVG is used
+        parent = max(parent, 16.0)
+    return _length({"larger": "1.2em", "smaller": "1em"}.get(value, value), parent, parent) or parent
+
+
 def _inherit(parent, own):
     """The settings an element is drawn with, given those of the element around it."""
     if not own and parent["vector-effect"] == parent["filter"] == "none":
@@ -391,7 +415,7 @@ def _inherit(parent, own):
             style[name] = parent[name]
         elif value not in ("inherit", "unset", "revert", "revert-layer"):
             if name == "font-size":
-                value = _length(value, style[name], style[name]) or style[name]
+                value = _font_size(value, style[name])
             style[name] = _length(value, style["font-size"]) if name in _LEAST else value
     return style
 
@@ -401,21 +425,101 @@ _NON_RENDERED = {"defs", "symbol", "clippath", "mask", "pattern", "marker", "lin
 _MAX_USES = 50_000
 
 
+def _view_box(elem):
+    box = [float(n) for n in _NUM_RE.findall(elem.get("viewBox") or "")]
+    return box if len(box) == 4 and box[2] > 0 and box[3] > 0 else None
+
+
+def _fit(box, align, width, height):
+    """The matrix that scales and aligns a viewBox inside a viewport, as preserveAspectRatio says."""
+    sx, sy = width / box[2], height / box[3]
+    align = align or "xMidYMid"
+    if "none" not in align:
+        sx = sy = max(sx, sy) if "slice" in align else min(sx, sy)
+    x, y = (0.0 if f"{axis}Min" in align else 1.0 if f"{axis}Max" in align else 0.5 for axis in ("x", "Y"))
+    return (sx, 0.0, 0.0, sy, (width - box[2] * sx) * x - box[0] * sx, (height - box[3] * sy) * y - box[1] * sy)
+
+
 def _symbol_fit(symbol, use, canvas):
     """How a symbol's viewBox is scaled and aligned inside the <use> that draws it."""
-    box = [float(n) for n in _NUM_RE.findall(symbol.get("viewBox") or "")]
-    if len(box) != 4 or box[2] <= 0 or box[3] <= 0:
+    box = _view_box(symbol)
+    if not box:
         return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     size = []
     for name, full in zip(("width", "height"), canvas):
         value = use.get(name) or symbol.get(name) or "100%"
         size.append(full * _f(value) / 100 if value.strip().endswith("%") else _f(value))
-    sx, sy = size[0] / box[2], size[1] / box[3]
-    align = symbol.get("preserveAspectRatio") or "xMidYMid"
-    if "none" not in align:
-        sx = sy = max(sx, sy) if "slice" in align else min(sx, sy)
-    x, y = (0.0 if f"{axis}Min" in align else 1.0 if f"{axis}Max" in align else 0.5 for axis in ("x", "Y"))
-    return (sx, 0.0, 0.0, sy, (size[0] - box[2] * sx) * x - box[0] * sx, (size[1] - box[3] * sy) * y - box[1] * sy)
+    return _fit(box, symbol.get("preserveAspectRatio"), *size)
+
+
+def _vertices(outline):
+    """(role, x, y, angle) for every point of a path that can carry a marker."""
+    found = []
+    for pieces, closed in _path_points(outline)[1]:
+        if not pieces:
+            continue
+        ends = []  # per piece: (start point, end point, angle leaving, angle arriving)
+        for points, sweep in pieces:
+            trace = _trace(points, sweep, ((1.0, 0.0), (0.0, 1.0)))
+            if trace:
+                first, last = trace[0], trace[-1]
+                ends.append((first[:2], last[:2], math.atan2(first[3], first[2]), math.atan2(last[3], last[2])))
+            else:  # no length, so no direction of its own
+                ends.append((points[0], points[0], None, None))
+        # Carry the nearest direction across zero-length pieces once in each direction.
+        before = [None]
+        for _, _, _, arrival in ends:
+            before.append(arrival if arrival is not None else before[-1])
+        after = [None] * (len(ends) + 1)
+        for n in reversed(range(len(ends))):
+            departure = ends[n][2]
+            after[n] = departure if departure is not None else after[n + 1]
+        if closed:
+            before[0], after[-1] = before[-1], after[0]
+        for n in range(len(ends) + 1):
+            x, y = ends[n][0] if n < len(ends) else ends[-1][1]
+            angles = [a for a in (before[n], after[n]) if a is not None]
+            angle = sum(angles) / len(angles) if angles else 0.0
+            if len(angles) == 2 and abs(angles[0] - angles[1]) > math.pi:
+                angle += math.pi  # bisect the smaller of the two angles
+            turns = [angle]
+            if closed and n in (0, len(ends)):  # SVG bisects here, some renderers use one side only: fit both
+                side = after[n] if n == 0 else before[n]
+                if side is not None:
+                    turns.append(side)
+            found.append((x, y, turns))
+    last = len(found) - 1
+    # the first and last vertex of the whole path are start and end, all others are mid
+    return [(role, x, y, angle) for n, (x, y, turns) in enumerate(found)
+            for role, applies in (("start", n == 0), ("mid", 0 < n < last), ("end", n == last)) if applies
+            for angle in turns]
+
+
+def _marker_matrix(marker, role, x, y, angle, stroke_width, em):
+    """Maps a marker's contents onto its vertex, with the viewport size. None if it paints nothing."""
+    width, height = (_length(marker.get(name) or "3", em) for name in ("markerWidth", "markerHeight"))
+    scale = 1.0 if marker.get("markerUnits") == "userSpaceOnUse" else stroke_width
+    if not width or not height or width < 0 or height < 0 or not scale:
+        return None
+    box = _view_box(marker)
+    content = _fit(box, marker.get("preserveAspectRatio"), width, height) if box else _IDENTITY
+    ref = []
+    for name, full, words in (("refX", box[2] if box else width, ("left", "center", "right")),
+                              ("refY", box[3] if box else height, ("top", "center", "bottom"))):
+        value = (marker.get(name) or "0").strip()
+        ref.append(full * words.index(value) / 2 if value in words else _length(value, em, full) or 0.0)
+    a, b, c, d, e, f = content
+    rx, ry = a * ref[0] + c * ref[1] + e, b * ref[0] + d * ref[1] + f
+    orient = (marker.get("orient") or "0").strip()
+    if orient in ("auto", "auto-start-reverse"):
+        turn = angle + (math.pi if orient == "auto-start-reverse" and role == "start" else 0.0)
+    else:
+        number = re.fullmatch(rf"({_NUM_RE.pattern})(deg|rad|grad|turn)?", orient)
+        units = {None: math.pi / 180, "deg": math.pi / 180, "rad": 1.0, "grad": math.pi / 200, "turn": math.tau}
+        turn = float(number[1]) * units[number[2]] if number else 0.0
+    cos, sin = math.cos(turn) * scale, math.sin(turn) * scale
+    placed = _compose((cos, sin, -sin, cos, x, y), (1.0, 0.0, 0.0, 1.0, -rx, -ry))
+    return placed, content, width, height
 
 
 def _canvas(root):
@@ -438,6 +542,45 @@ def _walk(root, media, fixed):
         refs = re.findall(r"""url\(\s*['"]?#([^'")\s]+)['"]?\s*\)""", value, re.I)
         return [ids[key] for key in refs if key in ids and ids[key].tag.split("}")[-1].lower() == "filter"]
 
+    @functools.cache
+    def context(elem):  # marker contents inherit other styles, but overflow is not inherited
+        parent = context(parents[elem]) if elem in parents else {**_STYLE, "overflow": "visible"}
+        declared = own(elem)
+        style = dict(_inherit(parent, declared))
+        value = declared.get("overflow")
+        if value == "inherit":
+            style["overflow"] = parent["overflow"]
+        elif value in ("initial", "unset"):
+            style["overflow"] = "visible"
+        elif value in ("revert", "revert-layer") or value is None:
+            style["overflow"] = "hidden" if elem.tag.split("}")[-1].lower() == "marker" else "visible"
+        else:
+            style["overflow"] = value
+        return style
+
+    def markers(outline, matrix, style, drawing):
+        refs = {}
+        for role in ("start", "mid", "end"):
+            found = re.fullmatch(r"""url\(\s*['"]?#([^'")\s]+)['"]?\s*\)""", style[f"marker-{role}"])
+            marker = ids.get(found[1]) if found else None
+            if marker is not None and marker.tag.split("}")[-1] == "marker" and f"#{found[1]}" not in drawing:
+                refs[role] = marker, drawing | {f"#{found[1]}"}
+        for role, x, y, angle in _vertices(outline) if refs else ():
+            if role not in refs:
+                continue
+            marker, inside = refs[role]
+            placed = _marker_matrix(marker, role, x, y, angle, style["stroke-width"], style["font-size"])
+            if not placed:
+                continue
+            if next(uses) > _MAX_USES:
+                raise ValueError(f"this SVG repeats its artwork through markers and <use> more than {_MAX_USES} times, too many to measure")
+            to_vertex, content, width, height = placed
+            if context(marker)["overflow"] in ("visible", "auto"):  # nothing is clipped: measure what is drawn
+                for child in marker:
+                    yield from walk(child, _compose(matrix, _compose(to_vertex, content)), context(marker), inside, ())
+            else:  # clipped to the marker's viewport, which is never smaller than the paint
+                yield _box(0, 0, width, height), "", _compose(matrix, to_vertex), _STYLE
+
     def walk(elem, matrix, style, drawing, active, use=None):
         tag = elem.tag.split("}")[-1].lower()
         if tag in _NON_RENDERED and not (tag == "symbol" and use is not None):
@@ -457,9 +600,13 @@ def _walk(root, media, fixed):
         regions = [(flt, _empty_box()) for flt in filters(style["filter"])]
         active.extend((box, _IDENTITY) for _, box in regions)
         pts, outline = _shape_points(elem)
+        if tag == "text":
+            pts = _text_points(elem, style, own, parents, ids, canvas, fixed)
         for box, relative in active:
             _cover(box, pts, relative)
         yield pts, outline, matrix, style
+        if tag in ("path", "line", "polyline", "polygon", "rect", "circle", "ellipse"):
+            yield from markers(outline, matrix, style, drawing)
 
         for child in elem:
             yield from walk(child, matrix, style, drawing, active)
@@ -639,6 +786,166 @@ def _shape_points(elem):
     elif tag == "path":
         return _path_points(elem.get("d", ""))[0], elem.get("d", "")
     return [], ""
+
+
+# The font is up to the viewer, so these are the widest letters of some 30 common fonts, in em. Other plain letters: 0.95.
+_WIDTHS = {char: width for width, chars in (
+    (0.45, " !',.ijl"), (0.6, "()I[]fr\"z:;t"), (0.75, "-?sv|/FJL\\abcdegkopqxy$*0123456789EPSTZ_`hnu{}"), (1.3, "@MmW%"))
+    for char in chars}
+_ABOVE, _BELOW, _BESIDE = 1.1, 0.35, 0.2  # how far letters reach from where they are placed, accents and slanted ones included
+# How far other baselines move them. Not every viewer follows these, so the crop also fits the usual baseline.
+_BASELINES = {"hanging": (1.1, 1.1), "text-before-edge": (1.1, 1.4), "text-top": (1.1, 1.4), "middle": (1.1, 0.7),
+              "central": (1.1, 0.8), "mathematical": (1.1, 0.9), "text-after-edge": (1.4, 0.35), "text-bottom": (1.4, 0.35),
+              "ideographic": (1.4, 0.35)}
+
+
+@functools.cache
+def _letter_width(char):
+    plain = unicodedata.normalize("NFD", char)[0]
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):  # drawn on top of the letter before
+        return 0.0
+    if plain.isascii():
+        return _WIDTHS.get(plain, 0.95)
+    return 1.4 if unicodedata.category(char) == "So" else 1.1
+
+
+def _text_letters(text, style, own, parents, ids, canvas, fixed):
+    """Every visible letter of a <text> with its settings and position lists, and points around text that follows a path."""
+    letters, pts = [], []
+
+    def collect(elem, style, scopes, moved, keep):
+        found, placed = own(elem), {}
+        space = elem.get("{http://www.w3.org/XML/1998/namespace}space")
+        keep = space == "preserve" if space else keep
+        up, down = _BASELINES.get(style["dominant-baseline"], (_ABOVE, _BELOW))
+        if elem is not text:  # neither of these is inherited
+            other = _BASELINES.get(found.get("alignment-baseline"), (up, down))
+            shift = found.get("baseline-shift", "0")
+            shift = {"super": 0.6, "sub": -0.4}.get(shift, 0) * style["font-size"] or _length(
+                shift, style["font-size"], style["font-size"] * 1.2) or 0.0
+            up, down, moved = max(up, other[0]), max(down, other[1]), (min(moved[0], moved[0] + shift), max(moved[1], moved[1] + shift))
+        for name, full in ("x", canvas[0]), ("y", canvas[1]), ("dx", canvas[0]), ("dy", canvas[1]), ("textLength", canvas[0]):
+            values = re.split(r"[\s,]+", (elem.get(name) or "").strip())
+            placed[name] = [size for value in values if (size := _length(value, style["font-size"], full)) is not None]
+            if "%" in "".join(values):  # a share of the canvas, which the crop changes: write down today's place
+                fixed.setdefault(elem, {})[name] = " ".join(f"{size:.12g}" for size in placed[name])
+        scopes, first = [*scopes, (placed, len(letters))], len(letters)
+        turned = any(_f(n) for scope in (elem, parents.get(elem)) if scope is not None for n in _NUM_RE.findall(scope.get("rotate") or ""))
+
+        def add(run):
+            preserve = keep or style["white-space"].startswith(("pre", "break"))
+            for char in run or "":
+                if char in " \t\r\n":
+                    char = " "
+                    if not preserve and (not letters or letters[-1]["char"] == " "):
+                        continue
+                at = {name: next((values[name][len(letters) - start] for values, start in reversed(scopes)
+                                  if len(letters) - start < len(values[name])), None) for name in ("x", "y", "dx", "dy")}
+                letters.append({**at, "char": char, "style": style, "turned": turned, "stretch": 1.0, "keep": preserve,
+                                "up": up * style["font-size"] + moved[1], "down": down * style["font-size"] - moved[0]})
+
+        add(elem.text)
+        for child in elem:
+            tag = child.tag.split("}")[-1].lower()
+            inner = _inherit(style, own(child))
+            if tag in ("tspan", "a", "tref", "altglyph"):
+                collect(child, inner, scopes, moved, keep)
+            elif tag == "textpath":
+                link = child.get("href") or child.get("{http://www.w3.org/1999/xlink}href") or ""
+                target = ids.get(link.strip()[1:])
+                if target is not None:  # anywhere along the path, on either side
+                    size = max(_inherit(style, own(e))["font-size"] for e in child.iter())
+                    moves = sum(abs(_f(n)) for e in child.iter() for n in (e.get("dy") or "").split())
+                    reach = size * 1.4 + _text_stroke(inner) + moves
+                    line, matrix = _shape_points(target)[0], _transform(target.get("transform"))
+                    a, b, c, d, e, f = matrix
+                    pts.extend(corner for x, y in line for corner in _around(a * x + c * y + e, b * x + d * y + f, reach))
+            add(child.tail)
+        if placed["textLength"]:
+            total = sum(_letter_width(item["char"]) * item["style"]["font-size"] for item in letters[first:])
+            for item in letters[first:] if total else ():
+                item["stretch"] = placed["textLength"][0] / total
+
+    keep, above = False, text
+    while above is not None and above.get("{http://www.w3.org/XML/1998/namespace}space") is None:
+        above = parents.get(above)
+    if above is not None:
+        keep = above.get("{http://www.w3.org/XML/1998/namespace}space") == "preserve"
+    collect(text, style, [], (0.0, 0.0), keep)
+    while letters and letters[-1]["char"] == " " and not letters[-1]["keep"]:
+        letters.pop()
+    return letters, pts
+
+
+def _around(x, y, reach):
+    return _box(x - reach, y - reach, x + reach, y + reach)
+
+
+def _text_stroke(style):
+    """How far a stroke reaches beyond the letters, sharp corners included."""
+    if style["stroke"] in ("none", "transparent"):
+        return 0.0
+    return style["stroke-width"] / 2 * (style["stroke-miterlimit"] if style["stroke-linejoin"].startswith("miter") else 1.0)
+
+
+def _text_points(text, style, own, parents, ids, canvas, fixed):
+    """Points around a <text>. Its size depends on the font of the viewer, so this is generous rather than exact."""
+    letters, pts = _text_letters(text, style, own, parents, ids, canvas, fixed)
+    vertical = style["writing-mode"].startswith(("tb", "vertical"))
+    along, across = ("y", "x") if vertical else ("x", "y")
+    backwards = style["direction"] == "rtl" or any(unicodedata.bidirectional(item["char"]) in ("R", "AL") for item in letters)
+
+    def wide(item):
+        return max(_letter_width(item["char"]), 1.1 if vertical else 0.0)
+
+    # Where a letter ends up follows from the widths before it, so lay the text out in narrow, wide and typewriter letters.
+    layouts = [lambda item: min(0.2, _letter_width(item["char"])), wide, lambda item: max(0.61, wide(item) if wide(item) > 1 else 0)]
+    if any(item["stretch"] != 1 for item in letters):  # textLength, which some viewers ignore
+        layouts.append(lambda item: _letter_width(item["char"]) * item["stretch"])
+    for width, sign in itertools.product(layouts, (1, -1) if backwards else (1,)):
+        place, line, chunk, began = 0.0, 0.0, [], 0.0
+
+        def finish():
+            anchor = chunk[0][-1]["style"]["text-anchor"] if chunk else "start"
+            part = {"middle": 0.5, "end": 1.0}.get(anchor, 0.0)
+            shift = shifted = part * (began - place)
+            if chunk:  # where text steps back, SVG 2 viewers anchor its outer ends and older ones where the pen starts and stops
+                ends = [end for start, _, size, _ in chunk for end in (start, start + size)][::sign]
+                first, last = (min(ends), max(ends))[::sign]
+                shifted = chunk[0][0] - first - part * (last - first)
+                if abs(shifted - shift) < 1e-6:
+                    shifted = shift
+            rows = {}  # letters side by side share one box
+            for shift, (start, base, size, item) in itertools.product({shift, shifted}, chunk):
+                em, stroke = item["style"]["font-size"], _text_stroke(item["style"])
+                left, right = sorted((start + shift, start + shift + size))
+                side = _BESIDE * em + stroke
+                box = None
+                if item["turned"]:
+                    box = _around(start + shift, base, math.hypot(max(size, em), max(item["up"], item["down"])) + side)
+                else:
+                    up, down = (em, em) if vertical else (item["up"], item["down"])
+                    row = rows.setdefault((base - up - stroke, base + down + stroke), [math.inf, -math.inf])
+                    row[:] = min(row[0], left - side), max(row[1], right + side)
+                pts.extend((y, x) if vertical else (x, y) for x, y in box or ())
+            for (top, bottom), (left, right) in rows.items():
+                pts.extend((y, x) if vertical else (x, y) for x, y in _box(left, top, right, bottom))
+            return place + part * (began - place)
+
+        for item in letters:
+            if item[along] is not None or item[across] is not None:  # each new position is anchored on its own
+                place = finish()
+                place = began = place if item[along] is None else item[along]
+                line, chunk = line if item[across] is None else item[across], []
+            em = item["style"]["font-size"]
+            place, line = place + (item["d" + along] or 0.0), line + (item["d" + across] or 0.0)
+            size = sign * width(item) * em
+            if item["char"] != " ":
+                chunk.append((place, line, size, item))
+            gaps = [item["style"]["letter-spacing"], *([item["style"]["word-spacing"]] if item["char"] == " " else [])]
+            place += size + sign * sum(max(0.0, _length(gap, em) or 0.0) for gap in gaps)
+        finish()
+    return pts
 
 
 def _filter_region(flt, ids, box, canvas, fixed):

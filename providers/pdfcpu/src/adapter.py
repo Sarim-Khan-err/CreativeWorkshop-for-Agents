@@ -80,8 +80,18 @@ def _require_plain_pdf(path):
     raise ValueError("this PDF is password-protected. Run document.pdf.decrypt on it first")
 
 
+def _pages(value):
+    """People write "2, 4" and "1 - 3"; pdfcpu only reads selections without spaces."""
+    return re.sub(r"\s*([,-])\s*", r"\1", str(value or "").strip())
+
+
+def _keep_percents(text):
+    """pdfcpu drops the last % of a row, unless it starts %p (page number) or %P (page count)."""
+    return re.sub(r"%+(?![%pP])", r"\g<0>%", text)
+
+
 def delete_pages(inp, s, out_dir):
-    pages = str(s.get("pages", "2")).strip()
+    pages = _pages(s.get("pages", "2"))
     out = os.path.join(out_dir, "document.pdf")
     _run(["pages", "remove", "--pages", pages, "--", inp, out], out_dir)
     result = _doc_out(out, out_dir)
@@ -92,7 +102,7 @@ def delete_pages(inp, s, out_dir):
 
 
 def extract_pages(inp, s, out_dir):
-    pages = str(s.get("pages", "1")).strip()
+    pages = _pages(s.get("pages", "1"))
     out = os.path.join(out_dir, "document.pdf")
     _run(["trim", "--pages", pages, "--", inp, out], out_dir)
     if os.path.getsize(out) == 0:  # pdfcpu exits 0 when no page matches
@@ -112,7 +122,7 @@ def _require_match(inp, pages, out_dir):
 
 def rotate(inp, s, out_dir):
     deg = str(int(s.get("degrees", 90)))
-    pages = (s.get("pages") or "").strip()
+    pages = _pages(s.get("pages"))
     out = os.path.join(out_dir, "document.pdf")
     args = ["rotate"]
     if pages:
@@ -137,12 +147,14 @@ def page_numbers(inp, s, out_dir):
     out = os.path.join(out_dir, "document.pdf")
     _require_font_chars(fmt)
     desc = f"pos:{pos}, rot:0, scale:0.4 rel, points:10, margins:12"
-    _run(["stamp", "add", "--mode", "text", "--", fmt, desc, inp, out], out_dir)
+    _run(["stamp", "add", "--mode", "text", "--", _keep_percents(fmt), desc, inp, out], out_dir)
     return _doc_out(out, out_dir)
 
 
 def watermark(inp, s, out_dir):
     text = str(s.get("text", "DRAFT"))
+    if re.search("%[pP]", text):
+        raise ValueError(f"{text!r} would print page numbers after the % sign. Put a space between % and the letter p")
     opacity = float(s.get("opacity", 0.3))
     cmd = "stamp" if s.get("on_top", True) else "watermark"
     out = os.path.join(out_dir, "document.pdf")
@@ -152,7 +164,7 @@ def watermark(inp, s, out_dir):
     sizes = json.loads(info[info.index("{"):])["infos"][0]["pageSizes"]
     scale = min([0.7] + [size["height"] / size["width"] for size in sizes])
     desc = f"op:{opacity:.2f}, scale:{scale:.2f} rel, rot:35"
-    _run([cmd, "add", "--mode", "text", "--", text, desc, inp, out], out_dir)
+    _run([cmd, "add", "--mode", "text", "--", _keep_percents(text), desc, inp, out], out_dir)
     return _doc_out(out, out_dir)
 
 
@@ -173,10 +185,15 @@ def read_form(inp, s, out_dir):
     return {"fields": {"path": json_path, "format": "json", "props": {"field_count": count}}}
 
 
+def _by_number(name):
+    """Order page 2 before page 10."""
+    return [int(part) if part.isdecimal() else part for part in re.split(r"([0-9]+)", name)]
+
+
 def _pack_zip(stage_dir, zip_path, manifest=None):
     names = []
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for fname in sorted(os.listdir(stage_dir)):
+        for fname in sorted(os.listdir(stage_dir), key=_by_number):
             full = os.path.join(stage_dir, fname)
             if not os.path.isfile(full):
                 continue
@@ -205,7 +222,7 @@ def pdf_split(inp, s, out_dir):
 
 
 def extract_images(inp, s, out_dir):
-    pages = str(s.get("pages") or "").strip()
+    pages = _pages(s.get("pages"))
     if pages:
         _require_match(inp, pages, out_dir)
     stage = tempfile.mkdtemp(dir=out_dir)

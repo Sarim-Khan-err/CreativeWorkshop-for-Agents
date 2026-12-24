@@ -138,5 +138,57 @@ class PandocTests(unittest.TestCase):
             self.assertIn('src="figure.png"', f.read())
 
 
+    def convert(self, path, fmt, **settings):
+        return self.call({"method": "invoke", "params": {
+            "capability": "document.convert.markup@1", "settings": {"format": fmt, **settings},
+            "inputs": {"document": {"path": path}}, "output_dir": tempfile.mkdtemp(dir=self.tmp)}})[0]
+
+    def text(self, path, fmt, **settings):
+        response = self.convert(path, fmt, **settings)
+        self.assertNotIn("error", response, response.get("error"))
+        with open(response["result"]["outputs"]["document"]["path"], encoding="utf-8") as f:
+            return f.read()
+
+    def test_pictures_inside_a_document_reach_the_text(self):
+        picture = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        source = os.path.join(self.tmp, "source.md")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(f"Before ![dot](data:image/png;base64,{picture}) after\n")
+        for kind in ("docx", "odt", "epub", "rtf"):
+            packed = self.convert(source, kind)["result"]["outputs"]["document"]["path"]
+            for fmt, settings in (("md", {}), ("rst", {}), ("html", {}), ("html", {"standalone": False})):
+                with self.subTest(kind=kind, fmt=fmt, **settings):
+                    text = self.text(packed, fmt, **settings)
+                    self.assertIn("data:image/png;base64," + picture, text)
+                    self.assertNotIn("cw-pictures", text)
+            with self.subTest(kind=kind, fmt="tex"):
+                error = self.convert(packed, "tex")["error"]
+                self.assertIn("pictures", error["message"])
+                self.assertIn("html", error["data"]["fix"])
+
+    def test_a_document_without_pictures_still_becomes_latex(self):
+        packed = self.convert(SAMPLE_MD, "docx")["result"]["outputs"]["document"]["path"]
+        self.assertIn("CreativeWorkshop Sample", self.text(packed, "tex"))
+
+    def test_literal_picture_paths_in_text_are_kept(self):
+        source = os.path.join(self.tmp, "note.md")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write("Look in cw-pictures/media/image1.png for a copy.")
+        packed = self.convert(source, "docx")["result"]["outputs"]["document"]["path"]
+        for fmt in ("tex", "md", "html", "rst"):
+            with self.subTest(fmt=fmt):
+                self.assertIn("cw-pictures/media/image1.png", self.text(packed, fmt))
+
+    def test_accents_and_quotes_survive_older_text_files(self):
+        text = "\u201ccaf\u00e9\u201d \u2013 \u20ac5"
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "cp1252"):
+            for name, body in (("note.md", text), ("page.html", f"<p>{text}</p>"), ("NOTE.TXT", text)):
+                with self.subTest(encoding=encoding, name=name):
+                    path = os.path.join(self.tmp, name)
+                    with open(path, "w", encoding=encoding) as f:
+                        f.write(body)
+                    self.assertIn(text, self.text(path, "html"))
+
+
 if __name__ == "__main__":
     unittest.main()
