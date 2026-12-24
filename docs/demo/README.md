@@ -1,6 +1,8 @@
 # Make three social clips and a cover
 
-The README animation shows a real CreativeWorkshop run. It skips the processing time and plays the results at their original speed. Run the recipe below to hear the countdown in all three clips.
+![CreativeWorkshop turns a NASA launch video and supplied captions into a vertical reel, a square clip, a waveform video and a cover.](../assets/demo.webp)
+
+The animation shows a real CreativeWorkshop run. It skips the processing time and plays the results at their original speed. Run the recipe below to hear the countdown in all three clips.
 
 From the root of this checkout, run
 

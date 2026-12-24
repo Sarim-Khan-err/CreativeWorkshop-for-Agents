@@ -1,7 +1,7 @@
 """Pioneers: credit every project CreativeWorkshop builds on.
 
 Reads every provider's `upstream.repo`, and writes:
-  README.md      a small avatar grid (30 per row) between the pioneers markers
+  README.md      a small avatar grid between the pioneers markers
   PIONEERS.md    the full list: who, what, license, and which utilities they power
 
     .venv/bin/python tools/pioneers.py           # regenerate
@@ -23,8 +23,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PER_ROW = 30
-SIZE = 26                 # 30 × 26 px = 780 px: fits GitHub's README column with room to spare
+SIZE = 26
 START, END = "<!-- pioneers:start -->", "<!-- pioneers:end -->"
 
 
@@ -58,20 +57,16 @@ def _credit(owners, m, up):
 
 
 def grid(people):
-    rows, row = [], []
+    avatars = []
     for p in people:
         projects = ", ".join(x["name"] for x in p["projects"])
         count = sum(len(x["utilities"]) for x in p["projects"])
         title = f"{p['name']}: {projects} · powers {count} utilit{'y' if count == 1 else 'ies'}"
         image = (f'<img src="{_sized(p["avatar"], SIZE * 2)}" width="{SIZE}" height="{SIZE}" alt="{p["name"]}" title="{title}">'
                  if p["avatar"] else f'<sub title="{title}">{p["name"]}</sub>')
-        row.append(f'<a href="{p["url"]}">{image}</a>')
-        if len(row) == PER_ROW:
-            rows.append("".join(row))     # no whitespace between avatars: spaces would steal width
-            row = []
-    if row:
-        rows.append("".join(row))
-    return "<br>\n".join(rows)
+        avatars.append(f'<a href="{p["url"]}">{image}</a>')
+    # HTML renders each newline as a small space and wraps to fit the page.
+    return "\n".join(avatars)
 
 
 def readme_section(people):
