@@ -74,7 +74,7 @@ def _missing_characters(font, text):
     """Characters that would show as an empty box. Line breaks and invisible joiners never need a glyph."""
     cmap = font.getBestCmap() or {}
     return "".join(ch for ch in dict.fromkeys(text) if ord(ch) not in cmap and not ch.isspace()
-                   and unicodedata.category(ch)[0] != "C" and not "\ufe00" <= ch <= "\ufe0f")
+                   and unicodedata.category(ch) not in ("Cc", "Cf") and not "\ufe00" <= ch <= "\ufe0f")
 
 
 def convert_web(inp, s, out_dir):

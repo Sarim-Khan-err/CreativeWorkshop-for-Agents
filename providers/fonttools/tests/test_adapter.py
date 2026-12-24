@@ -160,6 +160,7 @@ class FontToolsTests(unittest.TestCase):
 
     def test_subset_refuses_letters_the_font_does_not_have(self):
         for settings, message in (({"text": "A\u4f60B\u597d"}, "does not have these characters: '\u4f60\u597d'"),
+                                  ({"text": "A\ue000"}, "does not have these characters: " + repr("\ue000")),
                                   ({"text": "", "unicodes": "U+4E00-4EFF"}, "none of the characters"),
                                   ({"text": "", "unicodes": ""}, "none of the characters")):
             with self.subTest(settings=settings):
