@@ -398,19 +398,24 @@ def pdf_redact(inp, s, out_dir):
                                    "bytes": os.path.getsize(out)}}}
 
 
-def _shown_dpi(doc):
-    """Picture number → the lowest resolution it is shown at. The larger it is shown, the more pixels it needs.
+def _picture_usage(doc):
+    """Find each picture's lowest displayed resolution and the masks shared by several pictures.
     Pictures with the same pixel size count as one: telling them apart means decoding every one of them."""
-    pictures, lowest = {}, {}
+    pictures, lowest, owners = {}, {}, {}
     for page in doc:
-        pictures.update({image[0]: image[2:4] for image in page.get_images(full=True)})
+        for image in page.get_images(full=True):
+            xref, mask = image[:2]
+            pictures[xref] = image[2:4]
+            if mask:
+                owners.setdefault(mask, set()).add(xref)
         for info in page.get_image_info():
             a, b, c, d = info["transform"][:4]
             across, down = math.hypot(a, b), math.hypot(c, d)
             if across and down:
                 size = info["width"], info["height"]
                 lowest[size] = min(lowest.get(size, math.inf), 72 * size[0] / across, 72 * size[1] / down)
-    return {xref: lowest[size] for xref, size in pictures.items() if size in lowest}
+    resolutions = {xref: lowest[size] for xref, size in pictures.items() if size in lowest}
+    return resolutions, {mask for mask, refs in owners.items() if len(refs) > 1 or mask in pictures}
 
 
 def _can_shrink(doc, xref):
@@ -427,14 +432,15 @@ def _can_shrink(doc, xref):
             and re.match(r"/Device(Gray|RGB|CMYK)|\[\s*/ICCBased|\[\s*/Cal(Gray|RGB)", space))
 
 
-def _shrink_picture(doc, xref, scale, quality):
+def _shrink_picture(doc, xref, scale, quality, shared_masks):
     """Replace a picture's pixels and nothing else, so the page around it cannot change."""
     kind, value = doc.xref_get_key(xref, "SMask")
     mask = int(value.split()[0]) if kind == "xref" else 0
     if not _can_shrink(doc, xref) or (mask and doc.xref_get_key(mask, "Matte")[0] != "null"):
         return      # with a matte, the picture and its see-through layer must stay the same size
     _replace_pixels(doc, xref, scale, lambda picture: picture.tobytes("jpeg", jpg_quality=quality), "/DCTDecode")
-    if mask and _can_shrink(doc, mask):
+    # A shared mask would be scaled repeatedly, even when its other owner needs full resolution.
+    if mask and mask not in shared_masks and _can_shrink(doc, mask):
         # JPEG would leave specks around the edges, so the see-through layer is stored exactly.
         _replace_pixels(doc, mask, scale, lambda picture: zlib.compress(picture.samples, 9), "/FlateDecode")
 
@@ -465,9 +471,10 @@ def pdf_compress(inp, s, out_dir):
     with fitz.open(inp) as doc:
         _require_unlocked(doc)
         page_count = len(doc)
-        for xref, shown in _shown_dpi(doc).items():
-            if shown > dpi + 18:    # a smaller gain is not worth the lost detail
-                _shrink_picture(doc, xref, dpi / shown, quality)
+        resolutions, shared_masks = _picture_usage(doc)
+        for xref, shown in resolutions.items():
+            if xref not in shared_masks and shown > dpi + 18:    # a smaller gain is not worth the lost detail
+                _shrink_picture(doc, xref, dpi / shown, quality, shared_masks)
         doc.save(out, garbage=4, deflate=deflate)
     if os.path.getsize(out) > bytes_in:
         shutil.copyfile(inp, out)

@@ -471,6 +471,21 @@ class PyMuPdfTests(unittest.TestCase):
         mask = after[0].get_images()[0][1]
         self.assertEqual([after.xref_get_key(mask, key)[1] for key in ("Width", "Height")], ["150", "100"])
 
+    def test_shared_transparency_keeps_enough_pixels_for_both_pictures(self):
+        doc = fitz.open()
+        page = doc.new_page(width=350, height=150)
+        picture = fitz.Pixmap(self.photo(), 1)
+        picture.set_alpha(bytes(255 if x % 40 < 20 else 60 for _ in range(400) for x in range(600)))
+        first = page.insert_image((0, 0, 60, 40), pixmap=picture)
+        second = page.insert_image((100, 0, 250, 100), pixmap=self.photo(space=fitz.csGRAY))
+        doc.xref_set_key(second, "SMask", doc.xref_get_key(first, "SMask")[1])
+        before, after = self.compress(doc)
+        images = after[0].get_images()
+        self.assertEqual([image[2] for image in images], [150, 150])
+        self.assertEqual(images[0][1], images[1][1])
+        self.assertGreaterEqual(int(after.xref_get_key(images[0][1], "Width")[1]), 150)
+        self.assertLess(self.difference(before, after), 2)
+
     def test_pictures_that_state_their_color_range_are_shrunk_too(self):
         for name, space, decode in (("usual", fitz.csRGB, "[0 1 0 1 0 1]"), ("negative", fitz.csRGB, "[1 0 1 0 1 0]"),
                                     ("print photo from Photoshop", fitz.csCMYK, "[1 0 1 0 1 0 1 0]")):
