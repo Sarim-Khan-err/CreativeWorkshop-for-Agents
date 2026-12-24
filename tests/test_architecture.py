@@ -140,7 +140,7 @@ class Pyramid(unittest.TestCase):
         self.assertEqual(registry.type_for_file("a-result-to-be-written.json"), "Data")
         self.assertEqual(registry.type_for_file("hero.lottie"), "Animation")
         with tempfile.TemporaryDirectory() as tmp:
-            for text in ("", "[1, 2]", "{broken"):
+            for text in ("", "[1, 2]", "{broken", "[" * 2000 + "]" * 2000):
                 path = os.path.join(tmp, "odd.json")
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 import zipfile
 
 from PIL import Image
@@ -112,6 +113,7 @@ class FramesTests(unittest.TestCase):
         self.assertEqual([reply["id"] for reply in replies], [1, None, None, 2, 3, 4])
         self.assertEqual([reply["error"]["code"] for reply in replies[1:5]], [-32700, -32600, -32600, -32601])
         self.assertEqual(replies[-1]["result"]["bindings"], ["animation.render.frames@1"])
+        self.assertRegex(replies[-1]["result"]["upstream_version"], r"^\d+\.\d+")
 
     def test_an_icon_that_is_not_in_the_file_is_reported(self):
         self.refuse(_with_text("A\ue000", "A"), "animation.missing-font")
@@ -162,6 +164,16 @@ class FramesTests(unittest.TestCase):
             with self.subTest(flag):
                 frame = self.render(_with_picture(u="", p=inside, **flag), fps=1)[0]
                 self.assertEqual(frame.getpixel((20, 20)), (0, 0, 255, 255))
+
+    def test_other_visible_layers_cannot_hide_a_missing_picture(self):
+        for uri in ("data:image/png," + urllib.parse.quote_from_bytes(_picture()),
+                    "data:application/octet-stream;base64," + base64.b64encode(_picture()).decode()):
+            with self.subTest(uri=uri[:30]):
+                scene = _with_picture(u="", p=uri)
+                scene["layers"].append(_square(_still([75, 25])))
+                frame = self.render(scene, fps=1)[0]
+                self.assertEqual(frame.getpixel((20, 20)), (0, 0, 255, 255))
+                self.assertEqual(frame.getpixel((75, 25)), RED)
 
     def test_a_picture_kept_elsewhere_is_named(self):
         self.assertIn("img_0.png", self.refuse(_with_picture(u="images/", p="img_0.png"), "animation.missing-pictures"))
@@ -220,6 +232,15 @@ class FramesTests(unittest.TestCase):
                 copies.append(f.read())
         self.assertEqual(copies[0], copies[1])
 
+
+    def test_failed_render_preserves_previous_archive(self):
+        path = self.ask(_lottie(_square(MOVING)), fps=5)["result"]["outputs"]["frames"]["path"]
+        with open(path, "rb") as f:
+            previous = f.read()
+        self.refuse(_lottie(), "animation.nothing-drawn")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), previous)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["frames.zip", "in.json"])
 
     def test_an_animation_that_draws_nothing_is_refused(self):
         for name, lottie in (("empty", _lottie()), ("outside the picture", _lottie(_square(_still([500, 500]))))):

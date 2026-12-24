@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import zipfile
 
 import thorvg_python as tvg
@@ -19,7 +20,7 @@ LONGEST = 60 * 60       # seconds
 
 def render_frames(path, settings, out_dir):
     background = _background(settings["background"])
-    lottie = lottie_file.read(path)
+    lottie, pictures = lottie_file.read(path)
     fps, width = settings["fps"], settings["width"] or max(1, round(lottie["w"]))
     height = max(1, round(lottie["h"] * (width / lottie["w"] if settings["width"] else 1)))
     seconds = (lottie["op"] - lottie["ip"]) / lottie["fr"]
@@ -28,17 +29,20 @@ def render_frames(path, settings, out_dir):
                    "choose a smaller width; an animation longer than an hour is probably damaged")
     count = max(1, round(seconds * fps))
     out, seen = os.path.join(out_dir, "frames.zip"), False
-    with zipfile.ZipFile(out, "w") as archive:      # PNG is compressed already
-        for number, frame in enumerate(_draw(lottie, width, height, count, lottie["fr"] / fps), 1):
-            seen = seen or frame.getbbox() is not None
-            if background:
-                frame = Image.alpha_composite(Image.new("RGBA", frame.size, background), frame)
-            data = io.BytesIO()
-            frame.save(data, "PNG", compress_level=3)
-            archive.writestr(zipfile.ZipInfo(f"frame_{number:05d}.png"), data.getvalue())
-    if not seen:
-        raise Stop("animation.nothing-drawn", "nothing in the animation was visible in any frame",
-                   "check in a Lottie player that it shows something, and export it again")
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        staged = os.path.join(work, "frames.zip")
+        with zipfile.ZipFile(staged, "w") as archive:      # PNG is compressed already
+            for number, frame in enumerate(_draw(lottie, pictures, width, height, count, lottie["fr"] / fps), 1):
+                seen = seen or frame.getbbox() is not None
+                if background:
+                    frame = Image.alpha_composite(Image.new("RGBA", frame.size, background), frame)
+                data = io.BytesIO()
+                frame.save(data, "PNG", compress_level=3)
+                archive.writestr(zipfile.ZipInfo(f"frame_{number:05d}.png"), data.getvalue())
+        if not seen:
+            raise Stop("animation.nothing-drawn", "nothing in the animation was visible in any frame",
+                       "check in a Lottie player that it shows something, and export it again")
+        os.replace(staged, out)
     return {"frames": {"path": out, "format": "zip", "props": {
         "frames": count, "fps": fps, "width": width, "height": height, "duration_sec": round(seconds, 3)}}}
 
@@ -53,11 +57,11 @@ def _background(value):
                    "use a hex colour such as #ffffff, or transparent") from None
 
 
-def _draw(lottie, width, height, count, step):
+def _draw(lottie, pictures, width, height, count, step):
     """Yield the animation as pictures, moving on by a step of its own frames each time."""
     engine = tvg.Engine()
     _check(engine.init(threads=0))
-    _check_pictures(engine, lottie)
+    _check_pictures(engine, pictures)
     animation, canvas = tvg.LottieAnimation(engine), tvg.SwCanvas(engine)
     picture = animation.get_picture()
     lottie = {**lottie, "op": lottie["op"] + 1}     # ThorVG stands still during the last frame, so let that be a spare one
@@ -73,9 +77,9 @@ def _draw(lottie, width, height, count, step):
         yield canvas.get_pillow()
 
 
-def _check_pictures(engine, lottie):
+def _check_pictures(engine, pictures):
     """ThorVG leaves out a picture it cannot read without a word, so let it try each one first."""
-    unreadable = [name for name, data in lottie_file.pictures(lottie)
+    unreadable = [name for name, data in pictures
                   if tvg.Picture(engine).load_data(data, "", None, copy=True) != tvg.Result.SUCCESS]
     if unreadable:
         raise Stop("animation.unreadable-picture", f"pictures in the animation are damaged or of an unknown kind: {', '.join(unreadable)}",
@@ -98,7 +102,8 @@ def invoke(params):
 
 
 def describe(_params):
-    return {"provider": PROVIDER, "bindings": [f"{name}@1" for name in HANDLERS]}
+    return {"provider": PROVIDER, "upstream_version": tvg.__version__,
+            "bindings": [f"{name}@1" for name in HANDLERS]}
 
 
 METHODS = {"describe": describe, "invoke": invoke}

@@ -13,7 +13,7 @@ import unicodedata
 import zipfile
 
 SCENE, PICTURE, TEXT, VIDEO = 0, 2, 5, 9        # layer types
-DAMAGED = (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError, zipfile.BadZipFile)
+DAMAGED = (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, RecursionError, zipfile.BadZipFile)
 
 
 class Stop(Exception):
@@ -25,7 +25,7 @@ class Stop(Exception):
 
 
 def read(path):
-    """The animation as a dict, with every picture inside it."""
+    """Return the animation and the bytes of each picture used by its visible layers."""
     try:
         if zipfile.is_zipfile(path):
             with zipfile.ZipFile(path) as package:
@@ -37,29 +37,12 @@ def read(path):
         if not all(map(math.isfinite, size_and_time)) or lottie["op"] <= lottie["ip"] or min(size_and_time[2:]) <= 0:
             raise ValueError("it has no size or no length")
         layers = _shown_layers(lottie)
-        _embed_pictures(lottie, layers, pictures)
+        embedded = _embed_pictures(lottie, layers, pictures)
         _check_letters(lottie, layers)
     except DAMAGED:
         raise Stop("animation.unreadable", "this is not a Lottie animation, or it is damaged",
                    "export it again as Lottie JSON or .lottie") from None
-    return lottie
-
-
-def pictures(lottie):
-    """The name and the bytes of every embedded picture that is shown."""
-    used = _used_pictures(_shown_layers(lottie))
-    for asset in lottie.get("assets", []):
-        if asset.get("id") in used:
-            head, _, data = asset["p"].partition(",")
-            try:
-                data = base64.b64decode(data) if head.endswith("base64") else urllib.parse.unquote_to_bytes(data)
-            except binascii.Error:
-                data = b""
-            yield asset["id"], data
-
-
-def _used_pictures(layers):
-    return {layer["refId"] for layer in layers if layer["ty"] == PICTURE}
+    return lottie, embedded
 
 
 def _unpack(package):
@@ -103,22 +86,39 @@ def _shown_layers(lottie):
 
 
 def _embed_pictures(lottie, layers, pictures):
-    used = _used_pictures(layers)
-    missing = []
+    used = {layer["refId"] for layer in layers if layer["ty"] == PICTURE}
+    missing, embedded = [], []
     for asset in lottie.get("assets", []):
         if asset.get("id") not in used:
             continue
         name = posixpath.basename(asset["p"])
         if name in pictures:
-            kind = os.path.splitext(name)[1].lstrip(".").lower().replace("jpg", "jpeg")
-            asset["p"] = f"data:image/{kind};base64," + base64.b64encode(pictures[name]).decode()
-        elif not asset["p"].startswith("data:"):
+            data = pictures[name]
+            mime = "image/" + os.path.splitext(name)[1].lstrip(".").lower().replace("jpg", "jpeg")
+        elif asset["p"].startswith("data:"):
+            head, _, payload = asset["p"].partition(",")
+            mime = head[5:].split(";")[0]
+            try:
+                data = urllib.parse.unquote_to_bytes(payload)
+                if head.lower().endswith(";base64"):
+                    data = base64.b64decode(data)
+            except binascii.Error:
+                data = b""
+        else:
             missing.append(name)
             continue
+        # ThorVG can read the raw picture yet omit it from the scene unless the URI is canonical.
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif data.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        asset["p"] = f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+        embedded.append((asset["id"], data))
         asset["e"] = 1      # ThorVG skips an embedded picture that is not marked as one
     if missing:
         raise Stop("animation.missing-pictures", f"the animation needs pictures that are not in the file: {', '.join(missing)}",
                    "export it again with its images included, or as .lottie")
+    return embedded
 
 
 def _check_letters(lottie, layers):

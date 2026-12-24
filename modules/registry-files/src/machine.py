@@ -365,7 +365,7 @@ def _json_keys(path):
     try:
         with open(path, encoding="utf-8-sig") as f:
             content = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return set()
     return set(content) if isinstance(content, dict) else set()
 
