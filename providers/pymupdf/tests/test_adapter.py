@@ -802,6 +802,37 @@ class FillFormTests(AdapterTestCase):
                 for top in (122, 222):
                     self.assertLess(min(doc[0].get_pixmap(clip=(52, top + 2, 298, top + 18)).samples), 128)
 
+    def test_inherited_choices_keep_label_value_and_index_together(self):
+        path = os.path.join(self.tmp, "parent.pdf")
+        for flags in (0, fitz.PDF_CH_FIELD_IS_COMBO, fitz.PDF_CH_FIELD_IS_COMBO | fitz.PDF_CH_FIELD_IS_EDIT):
+            with fitz.open() as doc:
+                page = doc.new_page()
+                parent, kid = doc.get_new_xref(), doc.get_new_xref()
+                doc.update_object(parent, f"<</FT/Ch/T(country)/Ff {flags}/V(PK)/I[0]/Opt[[(PK)(Pakistan)][(JP)(Japan)]]"
+                                          f"/DA(/Helv 12 Tf 0 g)/Kids[{kid} 0 R]>>")
+                doc.update_object(kid, f"<</Type/Annot/Subtype/Widget/Rect[50 600 300 640]/F 4/Parent {parent} 0 R>>")
+                doc.xref_set_key(page.xref, "Annots", f"[{kid} 0 R]")
+                doc.xref_set_key(doc.pdf_catalog(), "AcroForm", f"<</Fields[{parent} 0 R]>>")
+                doc.save(path)
+            cases = [("Japan", "JP", "[1]"), ("JP", "JP", "[1]"), ("", "null", "null")]
+            if flags & fitz.PDF_CH_FIELD_IS_EDIT:
+                cases.append(("Other", "Other", "null"))
+            for answer, stored, index in cases:
+                with self.subTest(flags=flags, answer=answer), fitz.open(self.filled({"country": answer}, path)["path"]) as doc:
+                    page = doc[0]
+                    widget = next(page.widgets())
+                    owner = int(doc.xref_get_key(widget.xref, "Parent")[1].split()[0])
+                    self.assertEqual(doc.xref_get_key(owner, "V")[1], stored)
+                    self.assertEqual(doc.xref_get_key(owner, "I")[1], index)
+                    self.assertEqual(doc.xref_get_key(widget.xref, "Opt")[0], "null")
+                    if stored == "JP":
+                        self.assertIn("Japan", page.get_text())
+
+    def test_conflicting_boolean_and_numeric_answers(self):
+        for data in ('{"agree": 1, "agree": true}', '{"code": false, "code": 0}', '{"size": [true], "size": [1]}'):
+            with self.subTest(data=data):
+                self.assertIn("more than one answer", self.fill(data)["error"]["message"])
+
     def test_fill_lists_with_labels_and_several_choices(self):
         path = os.path.join(self.tmp, "labels.pdf")
         with fitz.open() as doc:

@@ -562,7 +562,8 @@ def layers_to_psd(inp, s, out_dir):
 def _unique_answers(pairs):
     result = {}
     for name, value in pairs:
-        if name in result and result[name] != value:
+        # JSON distinguishes booleans from numbers, including inside multi-select lists.
+        if name in result and json.dumps(result[name], sort_keys=True) != json.dumps(value, sort_keys=True):
             raise ValueError(f"field {name!r} has more than one answer")
         result[name] = value
     return result
@@ -591,6 +592,20 @@ def _text_value(name, value):
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise ValueError(f"field {name!r} takes text or a number, got {json.dumps(value, ensure_ascii=False)}")
     return str(value)
+
+
+def _load_options(doc, page, field):
+    """PyMuPDF loses label/value pairs when the widget inherits its choices."""
+    if doc.xref_get_key(field.xref, "Opt")[0] != "null":
+        return
+    owner = _owner(doc, field)
+    kind, options = doc.xref_get_key(owner, "Opt")
+    if kind != "null":
+        doc.xref_set_key(field.xref, "Opt", options)
+        try:
+            field.choice_values = page.load_widget(field.xref).choice_values
+        finally:
+            doc.xref_set_key(field.xref, "Opt", "null")
 
 
 def _choice_value(name, field, value):
@@ -786,6 +801,7 @@ def pdf_fill_form(inp, s, out_dir, data):
     with fitz.open(inp) as doc:
         _require_unlocked(doc)
         _check_form(doc)
+        choices = (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX)
         fields = {}
         pages = list(doc)    # a field stops working once its page is let go
         for page in pages:
@@ -794,6 +810,8 @@ def pdf_fill_form(inp, s, out_dir, data):
                     if doc.xref_get_key(field.xref, "V")[0] != "null":
                         raise ValueError("this PDF is signed, and filling it in would break the signature")
                 elif field.field_type != fitz.PDF_WIDGET_TYPE_BUTTON:
+                    if field.field_name in answers and field.field_type in choices:
+                        _load_options(doc, page, field)
                     fields.setdefault(field.field_name, []).append(field)
         if not fields:
             raise ValueError("this PDF has no form fields to fill in")
@@ -802,7 +820,6 @@ def pdf_fill_form(inp, s, out_dir, data):
             raise ValueError(f"this form has no field named {', '.join(map(repr, unknown))}. "
                              f"Its fields are: {', '.join(fields)}")
         buttons = (fitz.PDF_WIDGET_TYPE_CHECKBOX, fitz.PDF_WIDGET_TYPE_RADIOBUTTON)
-        choices = (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX)
         filled = 0
         for name, value in answers.items():
             group = fields[name]
@@ -838,8 +855,12 @@ def pdf_fill_form(inp, s, out_dir, data):
                 elif field.field_type == fitz.PDF_WIDGET_TYPE_COMBOBOX:
                     # the page shows the choice's label, which may differ from the value the form stores
                     label = field.choice_values[rows[0]] if rows else value[0] if value else ""
+                    owner = _owner(doc, field)
+                    options = doc.xref_get_key(field.xref, "Opt")[1]
                     _draw_text(doc, field, label if isinstance(label, str) else label[1])
-                    doc.xref_set_key(_owner(doc, field), "V", fitz.get_pdf_str(value[0]) if value else "null")
+                    doc.xref_set_key(field.xref, "Opt", options)
+                    doc.xref_set_key(owner, "V", fitz.get_pdf_str(value[0]) if value else "null")
+                    doc.xref_set_key(owner, "I", f"[{rows[0]}]" if rows else "null")
                 else:
                     _draw_text(doc, field, value)
             filled += 1
