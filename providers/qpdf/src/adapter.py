@@ -1,18 +1,100 @@
 """qpdf provider (via pikepdf / libqpdf): speaks provider-protocol@1."""
 import json
 import os
+import re
 import shutil
 import sys
+import textwrap
 
 import pikepdf
+from pikepdf.form import ExtendedAppearanceStreamGenerator
 
 PROVIDER = "qpdf"
+MULTILINE, PASSWORD, COMB = 1 << 12, 1 << 13, 1 << 24  # text field flags
+
+
+def _open(path):
+    try:
+        return pikepdf.open(path)
+    except pikepdf.PasswordError as exc:
+        raise ValueError("this PDF is password-protected. Run document.pdf.decrypt on it first") from exc
+
+
+def _drawn(widget):
+    """The text drawn for a form field."""
+    look = widget.obj.get("/AP", {}).get("/N")
+    if not isinstance(look, pikepdf.Stream):
+        return b""
+    return b"".join(bytes(part) for operands, operator in pikepdf.parse_content_stream(look)
+                    if str(operator) in ("Tj", "TJ")
+                    for item in operands for part in (item if isinstance(item, pikepdf.Array) else [item])
+                    if isinstance(part, pikepdf.String))
+
+
+def _name_letters(form):
+    """Fonts every reader has may leave out how letters are numbered, and then only plain ASCII could be drawn.
+
+    Returns the fonts without letter widths. Copies are changed, so what is already drawn stays the same.
+    """
+    fonts, unmeasured = form.get("/DR", {}).get("/Font", {}), set()
+    for name, font in list(fonts.items()):
+        if "/Widths" not in font:
+            unmeasured.add(name)
+            if "/Encoding" not in font and str(font.get("/BaseFont")).startswith(("/Helvetica", "/Times", "/Courier", "/Arial")):
+                fonts[name] = pikepdf.Dictionary({**dict(font.items()), "/Encoding": pikepdf.Name.WinAnsiEncoding})
+    return unmeasured
+
+
+def _wrap(field, width):
+    """Break lines by an average letter width, for fonts that do not say how wide their letters are."""
+    size = float(re.search(rb"([\d.]+)\s+Tf", field.default_appearance)[1]) or 11     # 0 means automatic
+    return "\n".join(row for line in field.value_as_string.splitlines()
+                     for row in textwrap.wrap(line, max(1, int(width / (size * 0.55)))) or [""])
+
+
+def _draw_values(pdf):
+    """Draw the values of a form that leaves it to the reader. QPDF alone puts every value on a single line."""
+    form = pdf.acroform
+    if not form.needs_appearances:
+        return
+    unmeasured = _name_letters(pdf.Root.AcroForm)
+    fields = [field for field in form.fields if field.field_type in ("/Tx", "/Ch") and field.value_as_string]
+    saved = []      # how the last program to fill the form drew it, with whatever fonts it had
+    for field in fields:
+        looks = [widget.obj.get("/AP", {}).get("/N") for widget in form.get_annotations_for_field(field)]
+        saved.append([(look, look.read_bytes()) if isinstance(look, pikepdf.Stream) else None for look in looks])
+        if field.field_type == "/Tx" and field.flags & PASSWORD:    # readers never show it
+            field.obj.V = pikepdf.String("*" * len(field.value_as_string))
+    pdf.generate_appearance_streams()
+    for field, looks in zip(fields, saved):
+        value, widgets = field.value_as_string, form.get_annotations_for_field(field)
+        width = min((float(widget.rect.width) for widget in widgets), default=0)
+        wraps = field.flags & MULTILINE and (len(value.splitlines()) > 1 or len(value) * 8 > width)
+        if field.field_type == "/Tx" and width and (wraps or field.flags & COMB):
+            try:
+                font = re.search(rb"(/\S+)\s+[\d.]+\s+Tf", field.default_appearance)
+                if wraps and font and font[1].decode("latin-1") in unmeasured:
+                    field.obj.V = pikepdf.String(_wrap(field, width))
+                ExtendedAppearanceStreamGenerator(pdf, form).generate_text(field)
+            except (AttributeError, LookupError, NotImplementedError, RuntimeError, TypeError, ValueError):
+                pass    # an unusual font: keep the single line
+        # Letters the form's font does not have are drawn as question marks.
+        for widget, look in zip(widgets, looks):
+            if _drawn(widget).count(b"?") <= value.count("?"):
+                continue
+            if look:
+                look[0].write(look[1])
+                widget.obj.AP.N = look[0]
+            if not look or not _drawn(widget):
+                raise ValueError(f"the form's font cannot draw every letter in the field "
+                                 f"{field.fully_qualified_name!r}: {value[:80]!r}. "
+                                 "Save the filled form in a PDF reader first, or use plain letters")
 
 
 def repair(inp, s, out_dir):
     linearize = bool(s.get("linearize", True))
     out = os.path.join(out_dir, "repaired.pdf")
-    with pikepdf.open(inp) as pdf:
+    with _open(inp) as pdf:
         pages = len(pdf.pages)
         pdf.save(out, linearize=linearize, fix_metadata_version=True)
     return {"document": {"path": out, "format": "pdf",
@@ -21,9 +103,9 @@ def repair(inp, s, out_dir):
 
 def flatten(inp, s, out_dir):
     out = os.path.join(out_dir, "flattened.pdf")
-    with pikepdf.open(inp) as pdf:
+    with _open(inp) as pdf:
         pages = len(pdf.pages)
-        pdf.generate_appearance_streams()  # draw values that have no appearance yet
+        _draw_values(pdf)
         pdf.flatten_annotations("all")
         pdf.save(out)
     return {"document": {"path": out, "format": "pdf",

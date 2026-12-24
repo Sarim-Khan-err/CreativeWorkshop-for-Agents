@@ -383,5 +383,35 @@ class Adapter(unittest.TestCase):
         self.assertNotEqual(results[("deutan", "vienot")], results[("deutan", "brettel")])
 
 
+    def test_reads_a_gimp_palette(self):
+        path = os.path.join(self.dir, "brand.gpl")
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write("GIMP Palette\nName: Brand\nColumns: 2\n# made by hand\n255 102   0\tDeep Orange\n  0 102 255\n")
+        payload = self.read(self.output("color.accessibility.simulate-cvd@1",
+                                        {"condition": "protan", "amount": 0.0, "method": "brettel"},
+                                        path, "palette", "palette"))
+        self.assertEqual([c["hex"] for c in payload["colors"]], ["#ff6600", "#0066ff"])
+
+    def test_contrast_needs_a_solid_background(self):
+        for background in ("transparent", "#ffffff80"):
+            error = self.invoke("color.accessibility.contrast@1", {},
+                                self.write("pair.json", {"foreground": "#000", "background": background}), "colors")["error"]
+            self.assertIn("see-through", error["message"])
+
+    def test_contrast_is_never_rounded_up_to_a_pass(self):
+        ref = self.output("color.accessibility.contrast@1", {},
+                          self.write("pair.json", {"foreground": "#0078D7", "background": "white"}), "colors", "report")
+        report = self.read(ref)
+        self.assertFalse(report["passes"]["aa_normal"])
+        self.assertLess(report["ratio"], 4.5)
+
+    def test_accepts_colours_as_people_paste_them(self):
+        for text in ("FF6600", " #ff6600 ", "f60"):
+            with self.subTest(text=text):
+                ref = self.output("color.convert.values@1", {"space": "srgb", "mapping": "clip"},
+                                  self.write("color.json", {"color": text}), "color", "converted")
+                self.assertEqual(self.read(ref)["hex"], "#ff6600")
+
+
 if __name__ == "__main__":
     unittest.main()

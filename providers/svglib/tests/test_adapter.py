@@ -53,6 +53,28 @@ class SvglibTests(unittest.TestCase):
             "inputs": {"vector": {"path": path, "format": "svg"}}, "output_dir": self.tmp,
         }})[0]
 
+    def test_artwork_the_pdf_would_lose_is_refused(self):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">'
+               '<defs><{0} id="a"{1}>{2}</{0}></defs><path d="M0 0H20V20z" {3}/></svg>')
+        box = '<rect width="20" height="20" fill="#fff"/>'
+        for tag, attrs, inside, use, fix in (
+            ("marker", "", "<path d='M0 0L9 5L0 9z'/>", 'marker-end="url(#a)"', "vector.svg.normalize"),
+            ("marker", "", "<path d='M0 0L9 5L0 9z'/>", "style=\"marker-end:url('#a')\"", "vector.svg.normalize"),
+            ("pattern", ' width="5" height="5"', box, 'fill="url(#a)"', "vector.render.raster"),
+            ("mask", "", '<circle r="5" fill="#fff"/>', 'mask="url(#a)"', "vector.render.raster"),
+            ("mask", "", '<rect width="9" height="20" fill="#fff"/>', 'mask="url(#a)"', "vector.render.raster"),
+            ("mask", "", box.replace("#fff", "black"), 'mask="url(#a)"', "vector.render.raster"),
+            ("mask", "", box.replace("/>", ' opacity="0"/>'), 'mask="url(#a)"', "vector.render.raster"),
+            ("mask", ' width="50%"', box, 'mask="url(#a)"', "vector.render.raster"),
+        ):
+            message = self.convert_text(svg.format(tag, attrs, inside, use)).get("error", {}).get("message", "")
+            self.assertIn(fix, message, (tag, use))
+        full = ' maskUnits="userSpaceOnUse" x="0" y="0" width="20" height="20"'
+        self.assertIn("result", self.convert_text(svg.format("mask", full, box, 'mask="url(#a)"')))
+        for tag, inside, use in (("mask", box, 'mask="url(#a)"'), ("pattern", box, 'fill="red"'),
+                                 ("clipPath", '<circle r="5"/>', 'clip-path="url(#a)"')):
+            self.assertIn("result", self.convert_text(svg.format(tag, "", inside, use)), tag)
+
     def test_import_does_not_change_reportlab(self):
         self.assertIs(textobject.PDFTextObject._formatText, ORIGINAL_FORMAT)
 

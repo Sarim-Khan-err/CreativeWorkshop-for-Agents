@@ -7,7 +7,7 @@ outputs:
   image: { type: Image, primary: true }
 settings:
   text:         { type: string, default: "Sample text", description: "text string to draw (supports newlines)" }
-  size:         { type: integer, minimum: 8, maximum: 400, default: 32, description: "font size in pixels" }
+  size:         { type: integer, minimum: 8, maximum: 400, default: 32, description: "font size in pixels; long text wraps and shrinks, or stops with an error if it cannot fit at 6 pixels" }
   color:        { type: string, default: "#ffffff", description: "text fill hex colour" }
   stroke_width: { type: integer, minimum: 0, maximum: 24, default: 2, description: "outline thickness in pixels" }
   stroke_color: { type: string, default: "#000000", description: "outline hex colour" }

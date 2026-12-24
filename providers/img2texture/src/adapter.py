@@ -1,10 +1,11 @@
 """img2texture provider: speaks provider-protocol@1 for creating seamless tileable textures."""
 import importlib.metadata
+import io
 import json
 import os
 import sys
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 from img2texture import image_to_seamless
 
 PROVIDER = "img2texture"
@@ -24,11 +25,30 @@ def _to_8bit(image):
     return image
 
 
+def _to_rgb(image, icc):
+    """The texture is RGB, so a print or grayscale profile no longer fits it: apply that one, and keep an RGB one."""
+    alpha = image.convert("RGBA").getchannel("A") if image.has_transparency_data else None
+    if icc and icc[16:20] != b"RGB ":
+        kind = {b"CMYK": "CMYK", b"GRAY": "L"}.get(icc[16:20])
+        if kind and (image.mode == "CMYK") == (kind == "CMYK"):
+            try:
+                image = ImageCms.profileToProfile(image.convert(kind), ImageCms.ImageCmsProfile(io.BytesIO(icc)),
+                                                  ImageCms.createProfile("sRGB"), outputMode="RGB")
+            except (ImageCms.PyCMSError, OSError):
+                pass                    # a damaged profile says nothing about the colours
+        icc = None
+    if alpha:
+        image = image.convert("RGB")
+        image.putalpha(alpha)
+    return image, icc
+
+
 def make_tileable(inp, s, out_dir):
     overlap = float(s.get("overlap", 0.2))
     with Image.open(inp) as im:
         im.load()
-        src = _to_8bit(ImageOps.exif_transpose(im))
+        src, icc = _to_rgb(_to_8bit(ImageOps.exif_transpose(im)), im.info.get("icc_profile"))
+        dpi = im.info.get("dpi")
     if src.has_transparency_data:
         # the library returns RGB only, so blend premultiplied colour and alpha separately
         pre = src.convert("RGBA").convert("RGBa")
@@ -38,7 +58,8 @@ def make_tileable(inp, s, out_dir):
     else:
         result = image_to_seamless(src.convert("RGB"), overlap=overlap)
     out = os.path.join(out_dir, "tileable.png")
-    result.save(out, "PNG")
+    result.info.pop("icc_profile", None)
+    result.save(out, "PNG", icc_profile=icc, dpi=dpi)
     return {"image": {"path": out, "format": "png",
                       "props": {"width": result.width, "height": result.height, "format": "png",
                                 "overlap": overlap, "bytes": os.path.getsize(out)}}}

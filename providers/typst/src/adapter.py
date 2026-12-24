@@ -30,6 +30,9 @@ def from_template(inp, s, out_dir):
     fallback_title = str(s.get("title", "Document"))
     with open(inp, encoding="utf-8-sig") as f:
         data = json.load(f)
+    if not data and data != 0:
+        raise ValueError("the JSON data is empty, so there is nothing to put in the document")
+    listed = isinstance(data, list) and all(isinstance(row, dict) for row in data)
     if not isinstance(data, dict):
         data = {"items": data}
     inputs = {}
@@ -41,14 +44,23 @@ def from_template(inp, s, out_dir):
 
     title = text(data.get("title") or fallback_title)
     subtitle = data.get("subtitle")
-    rows = []
-    for k, v in data.items():
-        if k in ("title", "subtitle"):
-            continue
-        # JSON spelling for true, false and lists; null is an empty cell, not the word "None"
-        val_str = v if isinstance(v, str) else "" if v is None else json.dumps(v, ensure_ascii=False)
-        rows.append(f"  [*{text(k)}*], [{text(val_str)}],")
-    table_body = "\n".join(rows) or "  [*Status*], [Ready],"
+
+    def table(columns, body):
+        return f"#table(columns: {columns}, inset: 6pt, stroke: 0.5pt + luma(200),\n{body}\n)"
+
+    def content(value):
+        if isinstance(value, dict) and value:
+            return table("(auto, 1fr)", "\n".join(f"  [*{text(k)}*], [{content(v)}]," for k, v in value.items()))
+        if isinstance(value, list) and any(value) and all(isinstance(row, dict) for row in value):
+            names = list(dict.fromkeys(name for row in value for name in row))
+            head = "  table.header(" + ", ".join(f"[*{text(name)}*]" for name in names) + "),\n"
+            return table(len(names), head + "\n".join(
+                "  " + " ".join(f"[{content(row.get(name))}]," for name in names) for row in value))
+        # JSON spelling for true, false and plain lists; null is an empty cell, not the word "None"
+        return text(value if isinstance(value, str) else "" if value is None else json.dumps(value, ensure_ascii=False))
+
+    details = {k: v for k, v in data.items() if k not in ("title", "subtitle")}
+    body = content(data["items"] if listed else details) if details else ""
 
     if layout == "card":
         page = '#set page(width: 120mm, height: auto, margin: 12mm)'
@@ -60,9 +72,7 @@ def from_template(inp, s, out_dir):
         "#set text(size: 11pt)\n"
         f"= {title}\n"
         + (f"_{text(subtitle)}_\n\n" if subtitle else "\n")
-        + "#table(columns: (auto, 1fr), inset: 6pt, stroke: 0.5pt + luma(200),\n"
-        + table_body
-        + "\n)\n"
+        + body + "\n"
     )
     src_path = os.path.join(out_dir, "template.typ")
     with open(src_path, "w", encoding="utf-8") as f:

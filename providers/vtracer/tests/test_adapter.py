@@ -42,6 +42,28 @@ class Adapter(unittest.TestCase):
         self.assertEqual((out["props"]["width"], out["props"]["height"]), (480, 320))
         self.assertGreater(out["props"]["paths"], 0)
 
+    def test_black_and_white_ignores_colours_under_transparent_pixels(self):
+        settings = {"palette": "black-and-white", "curves": "polygon", "ignore_specks": 4, "color_detail": 6}
+        path, traced = os.path.join(self.tmp, "logo.png"), {}
+        for ink in ("black", "red", "white", (255, 255, 255, 80)):
+            for hidden in ("black", "white"):
+                logo = Image.new("RGBA", (80, 80), hidden)
+                logo.putalpha(0)
+                logo.paste(ink, (20, 30, 50, 60))
+                logo.save(path)
+                vector = self.invoke("image.vectorize.trace@1", settings, tempfile.mkdtemp(dir=self.tmp), path)["result"]["outputs"]["vector"]
+                with open(vector["path"], encoding="utf-8") as f:
+                    traced[ink, hidden] = f.read()
+        solid = Image.new("RGB", (80, 80), "white")
+        solid.paste("black", (20, 30, 50, 60))
+        solid.save(path)
+        vector = self.invoke("image.vectorize.trace@1", settings, tempfile.mkdtemp(dir=self.tmp), path)["result"]["outputs"]["vector"]
+        with open(vector["path"], encoding="utf-8") as f:
+            expected = f.read()
+        self.assertIn("<path", expected)
+        for case, svg in traced.items():
+            self.assertEqual(svg, expected, case)
+
     def test_tagged_photos_are_traced_upright(self):
         settings = {"palette": "color", "curves": "polygon", "ignore_specks": 4, "color_detail": 6}
         tagged, upright = os.path.join(self.tmp, "tagged.png"), os.path.join(self.tmp, "plain.png")

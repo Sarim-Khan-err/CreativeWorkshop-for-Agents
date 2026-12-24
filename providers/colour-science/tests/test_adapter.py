@@ -150,5 +150,39 @@ class ColourScienceTests(unittest.TestCase):
             self.assertIn("choose cube or csp", response["error"]["message"])
 
 
+    def grade(self, image, settings, name="photo.png", **options):
+        path = os.path.join(self.tmp, name)
+        image.save(path, **options)
+        response = self.call({"method": "invoke", "params": {
+            "capability": "image.adjust.apply-lut@1", "settings": settings,
+            "inputs": {"image": {"path": path}}, "output_dir": tempfile.mkdtemp(dir=self.tmp)}})[0]
+        self.assertNotIn("error", response, response.get("error"))
+        with Image.open(response["result"]["outputs"]["image"]["path"]) as result:
+            result.load()
+            return result
+
+    def test_reads_a_lut_that_starts_with_a_byte_order_mark(self):
+        lut = os.path.join(self.tmp, "swap.cube")
+        rows = [f"{b} {g} {r}" for b in (0, 1) for g in (0, 1) for r in (0, 1)]     # swaps red and blue
+        with open(lut, "w", encoding="utf-8-sig") as f:
+            f.write("LUT_3D_SIZE 2\n" + "\n".join(rows) + "\n")
+        result = self.grade(Image.new("RGB", (8, 8), (255, 0, 0)), {"lut_path": lut}, dpi=(300, 300))
+        self.assertEqual(result.getpixel((4, 4)), (0, 0, 255))
+        self.assertEqual(round(result.info["dpi"][0]), 300)
+
+    def test_every_part_of_a_large_photo_is_graded_alike(self):
+        # Large photos are graded in blocks: the same column has to look the same from top to bottom.
+        column = Image.linear_gradient("L").rotate(90).resize((700, 1)).convert("RGB")
+        small = self.grade(column, {"preset": "warm"})
+        large = self.grade(column.resize((700, 900)), {"preset": "warm"})
+        self.assertEqual(large.tobytes(), small.tobytes() * 900)
+
+    def test_a_damaged_colour_profile_does_not_stop_the_photo(self):
+        icc = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        icc[128:] = bytes(len(icc) - 128)
+        result = self.grade(Image.new("RGB", (8, 8), "white"), {"preset": "warm"}, icc_profile=bytes(icc))
+        self.assertEqual(result.size, (8, 8))
+
+
 if __name__ == "__main__":
     unittest.main()

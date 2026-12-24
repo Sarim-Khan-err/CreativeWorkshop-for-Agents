@@ -8,7 +8,7 @@ outputs:
 settings:
   text:      { type: string, default: "WATERMARK", description: "watermark text" }
   opacity:   { type: number, minimum: 0.05, maximum: 1.0, default: 0.35, description: "watermark opacity from 0.05 to 1.0" }
-  size:      { type: integer, minimum: 8, maximum: 200, default: 28, description: "font size in pixels" }
+  size:      { type: integer, minimum: 8, maximum: 200, default: 28, description: "font size in pixels; long text wraps and shrinks, or stops with an error if it cannot fit at 6 pixels" }
   color:     { type: string, default: "#ffffff", description: "hex colour for the watermark text" }
   placement: { type: string, enum: [bottom-right, bottom-left, top-right, top-left, center, tiled], default: bottom-right, description: "corner, center, or diagonal tiled grid" }
 deterministic: true

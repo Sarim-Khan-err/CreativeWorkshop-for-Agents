@@ -68,6 +68,63 @@ class FontToolsTests(unittest.TestCase):
                 self.assertIn(message, response["error"]["message"])
         self.assertIn("result", self.invoke("font.instance.static@1", path))
 
+    def variable(self, axes, instances=(), names=()):
+        path = os.path.join(self.tmp, "named.ttf")
+        with TTFont(FONT) as font:
+            builder = FontBuilder(font=font)
+            builder.setupNameTable({"familyName": "Demo", "styleName": "Regular"})
+            for name_id, language, text in names:
+                font["name"].setName(text, name_id, 3, 1, language)
+            builder.setupFvar(axes, [{"location": place, "stylename": style} for style, place in instances])
+            builder.setupGvar({})
+            builder.save(path)
+        return path
+
+    def test_static_instances_are_named_for_their_style(self):
+        path = self.variable(
+            [("wght", 100, 400, 900, "Weight"), ("wdth", 50, 100, 150, "Width")],
+            [("Bold", {"wght": 700, "wdth": 100}), ("Light Italic", {"wght": 300, "wdth": 100}),
+             ("Condensed Bold", {"wght": 700, "wdth": 50})],
+            [(1, 0x411, "Old Name"), (25, 0x409, "DemoVariable")])
+        for axes, linked, style, ps in (
+                ("wght=700", ("Demo", "Bold"), "Bold", "Demo-Bold"),
+                ("wght=300", ("Demo Light", "Italic"), "Light Italic", "Demo-LightItalic"),
+                ("wght=700,wdth=50", ("Demo Condensed Bold", "Regular"), "Condensed Bold", "Demo-CondensedBold"),
+                ("wght=650", ("Demo wght650", "Regular"), "wght650", "Demo-wght650")):
+            with self.subTest(axes=axes):
+                result = self.invoke("font.instance.static@1", path, {"axes": axes})["result"]["outputs"]["font"]
+                with TTFont(result["path"]) as font:
+                    name = font["name"].getDebugName
+                    self.assertEqual((name(1), name(2)), linked)     # the four styles every app can group
+                    self.assertEqual((name(16), name(17), name(4), name(6)), ("Demo", style, f"Demo {style}", ps))
+                    self.assertNotIn("Old Name", {record.toUnicode() for record in font["name"].names})
+                    self.assertIsNone(name(25))
+                    self.assertEqual(bool(font["OS/2"].fsSelection & 1 << 5), linked[1] == "Bold")
+                    self.assertEqual(bool(font["head"].macStyle & 0b10), linked[1] == "Italic")
+                meta = self.invoke("font.inspect.metadata@1", result["path"])["result"]["outputs"]["metadata"]
+                self.assertEqual(meta["props"]["family"], "Demo")
+
+    def test_a_static_instance_at_the_default_keeps_its_names(self):
+        path = self.variable([("wght", 100, 400, 900, "Weight")], [("Book", {"wght": 400})])
+        result = self.invoke("font.instance.static@1", path)["result"]["outputs"]["font"]
+        with TTFont(result["path"]) as font:
+            self.assertEqual([font["name"].getDebugName(i) for i in (1, 2)], ["Demo", "Regular"])
+
+    def test_static_instance_refuses_what_the_font_cannot_do(self):
+        path = self.variable([("wght", 300, 400, 700, "Weight")])
+        for font, axes, message in ((path, "wght=900", "wght goes from 300 to 700"),
+                                    (path, "wght=nan", "wght goes from 300 to 700"),
+                                    (FONT, "wght=700", "not a variable font")):
+            with self.subTest(axes=axes, font=font):
+                response = self.invoke("font.instance.static@1", font, {"axes": axes})
+                self.assertIn(message, response["error"]["message"])
+
+    def test_the_default_weight_works_when_the_font_starts_heavier(self):
+        path = self.variable([("wght", 500, 600, 900, "Weight")], [("Medium", {"wght": 500})])
+        result = self.invoke("font.instance.static@1", path, {"axes": "wght=400"})["result"]["outputs"]["font"]
+        with TTFont(result["path"]) as font:
+            self.assertEqual((font["OS/2"].usWeightClass, font["name"].getDebugName(17)), (500, "Medium"))
+
     def test_outline_conversion_keeps_names_metrics_and_features(self):
         path = os.path.join(self.tmp, "featured.ttf")
         with TTFont(FONT) as font:
@@ -100,6 +157,20 @@ class FontToolsTests(unittest.TestCase):
         for source, expected in ((otf, "otf"), (FONT, "ttf")):
             font = self.invoke("font.subset.characters@1", source, {"text": "A", "format": "ttf"})["result"]["outputs"]["font"]
             self.assertEqual((font["format"], os.path.splitext(font["path"])[1]), (expected, f".{expected}"))
+
+    def test_subset_refuses_letters_the_font_does_not_have(self):
+        for settings, message in (({"text": "A\u4f60B\u597d"}, "does not have these characters: '\u4f60\u597d'"),
+                                  ({"text": "A\ue000"}, "does not have these characters: " + repr("\ue000")),
+                                  ({"text": "", "unicodes": "U+4E00-4EFF"}, "none of the characters"),
+                                  ({"text": "", "unicodes": ""}, "none of the characters")):
+            with self.subTest(settings=settings):
+                response = self.invoke("font.subset.characters@1", settings=settings)
+                self.assertIn(message, response["error"]["message"])
+
+    def test_subset_allows_line_breaks_and_gaps_in_ranges(self):
+        for settings in ({"text": "A\r\n\tB\ufe0f\u200d"}, {"text": "A", "unicodes": "U+0041-4EFF"}):
+            with self.subTest(settings=settings):
+                self.assertIn("result", self.invoke("font.subset.characters@1", settings=settings))
 
     def test_rename_leaves_no_old_names(self):
         path = os.path.join(self.tmp, "localized.ttf")
@@ -171,7 +242,7 @@ class FontToolsTests(unittest.TestCase):
         boxes = self.invoke("font.convert.glyphs-to-svg@1", settings={"text": "A\u4f60B\u597d"})
         self.assertIn("does not have these characters: '\u4f60\u597d'", boxes["error"]["message"])
 
-        static = self.invoke("font.instance.static@1", settings={"axes": "wght=600"})["result"]["outputs"]["font"]
+        static = self.invoke("font.instance.static@1")["result"]["outputs"]["font"]
         self.assertTrue(os.path.isfile(static["path"]))
 
 

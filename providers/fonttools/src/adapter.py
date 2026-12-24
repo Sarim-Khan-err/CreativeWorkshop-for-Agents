@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+import unicodedata
 import zlib
 
 import fontTools
@@ -45,6 +46,35 @@ def _cff_text(text, fallback):
     except UnicodeEncodeError:
         return fallback
     return text
+
+
+def _set_names(font, family, style):
+    """Name a font. Apps that know only regular, bold and italic see any other style as a family of its own."""
+    full = family if style.lower() == "regular" else f"{family} {style}"
+    ps = _postscript_name(family, style)
+    unique = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63]
+    linked_family, linked_style = family, style
+    if style.lower() not in ("regular", "bold", "italic", "bold italic"):
+        words = style.split()
+        linked_style = "Italic" if words[-1:] == ["Italic"] else "Regular"
+        linked_family = " ".join([family] + (words[:-1] if linked_style == "Italic" else words))
+    name_table = font["name"]
+    # Drop other platforms and languages too, or some systems keep showing the old name.
+    for nid in (1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 25):
+        name_table.removeNames(nameID=nid)
+    for nid, val in ((1, linked_family), (2, linked_style), (3, unique), (4, full), (6, ps), (16, family), (17, style)):
+        name_table.setName(val, nid, 3, 1, 0x409)
+    if "CFF " in font:  # OpenType fonts with PostScript outlines hold a second copy of the names
+        cff = font["CFF "].cff
+        cff.fontNames = [ps]
+        cff[0].FullName, cff[0].FamilyName = _cff_text(full, ps), _cff_text(family, ps)
+
+
+def _missing_characters(font, text):
+    """Characters that would show as an empty box. Line breaks and invisible joiners never need a glyph."""
+    cmap = font.getBestCmap() or {}
+    return "".join(ch for ch in dict.fromkeys(text) if ord(ch) not in cmap and not ch.isspace()
+                   and unicodedata.category(ch) not in ("Cc", "Cf") and not "\ufe00" <= ch <= "\ufe0f")
 
 
 def convert_web(inp, s, out_dir):
@@ -115,22 +145,10 @@ def glyphs_to_svg(inp, s, out_dir):
 
 def edit_rename(inp, s, out_dir):
     family = str(s.get("family", "Custom Font")).strip()
-    style = str(s.get("style", "Regular")).strip()
-    full = f"{family} {style}".strip() if style.lower() != "regular" else family
-    ps = _postscript_name(family, style)
-    unique = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63]
+    style = str(s.get("style", "Regular")).strip() or "Regular"
     with TTFont(inp) as font:
         fmt = font.flavor or ("otf" if ("CFF " in font or "CFF2" in font) else "ttf")
-        name_table = font["name"]
-        # Drop other platforms and languages too, or some systems keep showing the old name.
-        for nid in (1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 25):
-            name_table.removeNames(nameID=nid)
-        for nid, val in ((1, family), (2, style), (3, unique), (4, full), (6, ps), (16, family), (17, style)):
-            name_table.setName(val, nid, 3, 1, 0x409)
-        if "CFF " in font:  # OpenType fonts with PostScript outlines hold a second copy of the names
-            cff = font["CFF "].cff
-            cff.fontNames = [ps]
-            cff[0].FullName, cff[0].FamilyName = _cff_text(full, ps), _cff_text(family, ps)
+        _set_names(font, family, style)
         out = os.path.join(out_dir, f"renamed.{fmt}")
         font.save(out)
     return {"font": {"path": out, "format": fmt,
@@ -166,8 +184,8 @@ def inspect_metadata(inp, s, out_dir):
             axes = [{"tag": a.axisTag, "min": a.minValue, "default": a.defaultValue, "max": a.maxValue}
                     for a in font["fvar"].axes]
         meta = {
-            "family": _name(font, 1),
-            "style": _name(font, 2),
+            "family": _name(font, 16) or _name(font, 1),
+            "style": _name(font, 17) or _name(font, 2),
             "full_name": _name(font, 4),
             "version": _name(font, 5),
             "postscript_name": _name(font, 6),
@@ -192,8 +210,15 @@ def subset_characters(inp, s, out_dir):
     options = ft_subset.Options()
     options.flavor = None if fmt == "ttf" else fmt
     subsetter = ft_subset.Subsetter(options=options)
-    subsetter.populate(text=text, unicodes=ft_subset.parse_unicodes(unicodes) if unicodes else [])
+    ranges = ft_subset.parse_unicodes(unicodes) if unicodes else []
+    subsetter.populate(text=text, unicodes=ranges)
     with TTFont(inp) as font:
+        missing = _missing_characters(font, text)
+        if missing:
+            raise ValueError(f"the font does not have these characters: {missing!r}. Use a font that has them, "
+                             "or leave them out")
+        if not {*map(ord, text), *ranges} & set(font.getBestCmap() or {}):
+            raise ValueError("the font has none of the characters asked for, so the subset would be empty")
         before = len(font.getGlyphOrder())
         subsetter.subset(font)
         after = len(font.getGlyphOrder())
@@ -282,6 +307,16 @@ def convert_outlines(inp, s, out_dir):
                                "bytes": os.path.getsize(out)}}}
 
 
+def _instance_style(font, place):
+    """The font's own name for a place on its axes, such as Bold, or the settings that lead there."""
+    for instance in font["fvar"].instances:
+        name = _name(font, instance.subfamilyNameID)
+        if name and instance.coordinates == place:
+            return name
+    defaults = {axis.axisTag: axis.defaultValue for axis in font["fvar"].axes}
+    return " ".join(f"{tag}{value:g}" for tag, value in place.items() if value != defaults[tag])
+
+
 def instance_static(inp, s, out_dir):
     axes_raw = str(s.get("axes", "wght=400")).strip()
     coords = {}
@@ -297,14 +332,28 @@ def instance_static(inp, s, out_dir):
         fmt = "otf" if ("CFF " in font or "CFF2" in font) else "ttf"
         out = os.path.join(out_dir, f"static.{fmt}")
         instantiated = "fvar" in font
+        chosen = axes_raw != "wght=400"  # the default may not suit every font
+        if not instantiated and chosen:
+            raise ValueError("this is not a variable font: it has one fixed style, so its axes cannot be set")
         if instantiated:
             from fontTools.varLib import instancer
-            valid_axes = {a.axisTag for a in font["fvar"].axes}
-            filtered = {k: v for k, v in coords.items() if k in valid_axes}
-            unknown = sorted(set(coords) - valid_axes)
-            if unknown and axes_raw != "wght=400":  # the default may name an axis the font lacks
-                raise ValueError(f"the font has no axis {', '.join(unknown)}; it has {', '.join(sorted(valid_axes))}")
-            instancer.instantiateVariableFont(font, filtered, inplace=True, static=True)
+            axes = {a.axisTag: a for a in font["fvar"].axes}
+            unknown = sorted(set(coords) - set(axes))
+            if unknown and chosen:
+                raise ValueError(f"the font has no axis {', '.join(unknown)}; it has {', '.join(sorted(axes))}")
+            place = {tag: coords.get(tag, axis.defaultValue) for tag, axis in axes.items()}
+            for tag, axis in axes.items():
+                if not axis.minValue <= place[tag] <= axis.maxValue:
+                    if chosen:
+                        raise ValueError(f"{tag} goes from {axis.minValue:g} to {axis.maxValue:g} in this font, "
+                                         f"got {place[tag]:g}")
+                    place[tag] = min(max(place[tag], axis.minValue), axis.maxValue)
+            if any(place[tag] != axis.defaultValue for tag, axis in axes.items()):
+                # Otherwise every weight would carry the same name, and apps could not tell them apart.
+                _set_names(font, _name(font, 16) or _name(font, 1) or "Font", _instance_style(font, place))
+                font["head"].macStyle = 0
+                instancer.setRibbiBits(font)
+            instancer.instantiateVariableFont(font, place, inplace=True, static=True)
         font.flavor = None
         font.save(out)
         glyphs = len(font.getGlyphOrder())

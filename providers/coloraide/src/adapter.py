@@ -6,6 +6,7 @@ the rest of CreativeWorkshop.
 import json
 import math
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
 
@@ -20,6 +21,23 @@ PROVIDER = "coloraide"
 def _read_json(path):
     with open(path, encoding="utf-8-sig") as f:
         return json.load(f)
+
+
+def _color(text):
+    """A colour as people paste it: with spaces around it, or a hex code without its #."""
+    text = text.strip()
+    bare = re.fullmatch(r"(?:[0-9a-fA-F]{3,4}){1,2}", text)
+    return Color("#" + text if bare else text)
+
+
+def _read_gpl(path):
+    """The palette file of GIMP, Inkscape and Krita: red, green, blue and an optional name on each line."""
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
+        lines = f.read().splitlines()
+    if not lines or not lines[0].startswith("GIMP Palette"):
+        return None
+    rows = [re.match(r"\s*(\d+)\s+(\d+)\s+(\d+)(?:\s+(.*\S))?", line) for line in lines[1:]]
+    return [{"rgb": [int(row[n]) for n in (1, 2, 3)], **({"name": row[4]} if row[4] else {})} for row in rows if row]
 
 
 def _write_json(output_dir, name, payload, props):
@@ -75,11 +93,11 @@ def _channel(value, maximum):
 
 def _swatch_color(item):
     if isinstance(item, str):
-        return Color(item), None
+        return _color(item), None
     if not isinstance(item, dict):
         raise ValueError("palette colours must be strings or objects with hex or rgb")
     if isinstance(item.get("hex"), str):
-        color = Color(item["hex"])
+        color = _color(item["hex"])
     elif isinstance(item.get("rgb"), list) and len(item["rgb"]) == 3:
         color = Color("srgb", [_channel(v, 255.0) for v in item["rgb"]])
     else:
@@ -90,10 +108,12 @@ def _swatch_color(item):
 
 
 def _load_palette(path):
-    payload = _read_json(path)
-    items = payload.get("colors") if isinstance(payload, dict) else None
+    items = _read_gpl(path)
+    if items is None:
+        payload = _read_json(path)
+        items = payload.get("colors") if isinstance(payload, dict) else None
     if not isinstance(items, list) or not items:
-        raise ValueError("palette JSON must contain a non-empty 'colors' list")
+        raise ValueError("palette must contain a non-empty 'colors' list")
     return [_swatch_color(item) for item in items]
 
 
@@ -114,7 +134,7 @@ def _write_palette(output_dir, swatches, extra_props=None):
 def convert_values(params):
     s = params["settings"]
     text = _color_string(_read_json(params["inputs"]["color"]["path"]))
-    source = Color(text)
+    source = _color(text)
     target = source.convert(s["space"])
     names = Color.CS_MAP[s["space"]].channels
     values = dict(zip(names, target.coords(nans=False)))
@@ -142,7 +162,11 @@ def accessibility_contrast(params):
     foreground, background = payload.get("foreground"), payload.get("background")
     if not isinstance(foreground, str) or not isinstance(background, str):
         raise ValueError("contrast JSON needs string 'foreground' and 'background' fields")
-    ratio = Color.layer([foreground, background]).contrast(background)
+    front, back = _color(foreground), _color(background)
+    if back.alpha(nans=False) < 1:
+        raise ValueError("the background is see-through, so its contrast depends on what is behind it. "
+                         "Give the solid colour that people see")
+    ratio = Color.layer([front, back]).contrast(back)
     passes = {
         "aa_normal": ratio >= 4.5,
         "aa_large": ratio >= 3.0,
@@ -150,7 +174,7 @@ def accessibility_contrast(params):
         "aaa_large": ratio >= 4.5,
     }
     report = {"foreground": foreground, "background": background,
-              "ratio": round(ratio, 2), "passes": passes}
+              "ratio": math.floor(ratio * 100 + 1e-9) / 100, "passes": passes}
     out = _write_json(params["output_dir"], "contrast", report,
                       {"ratio": report["ratio"], "aa_normal": passes["aa_normal"],
                        "aaa_normal": passes["aaa_normal"]})
@@ -171,7 +195,7 @@ def accessibility_simulate_cvd(params):
 def palette_harmony(params):
     s = params["settings"]
     text = _color_string(_read_json(params["inputs"]["color"]["path"]))
-    base = Color(text)
+    base = _color(text)
     options = {"count": s["count"]} if s["harmony"] == "mono" else {}
     colors = base.harmony(s["harmony"], space=s["space"], **options)
     swatches = [_swatch(color) for color in colors]

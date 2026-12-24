@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+import re
 import sys
 
 import openpyxl
@@ -18,11 +19,16 @@ def _converter():
     return _MD
 
 
+def _one_line(value):
+    """A cell as it fits in a format where a line break would end the row."""
+    return "" if value is None else re.sub(r"\r\n|\r|\n", " ", str(value))
+
+
 def _rows_to_markdown(rows):
     if not rows:
         return ""
     width = max(len(r) for r in rows)
-    norm = [["" if v is None else str(v).replace("|", "\\|").replace("\n", " ") for v in list(r) + [""] * (width - len(r))] for r in rows]
+    norm = [[_one_line(v).replace("|", "\\|") for v in list(r) + [""] * (width - len(r))] for r in rows]
     lines = ["| " + " | ".join(norm[0]) + " |", "| " + " | ".join(["---"] * width) + " |"]
     for r in norm[1:]:
         lines.append("| " + " | ".join(r) + " |")
@@ -54,6 +60,37 @@ def _xlsx_to_markdown(path):
         wb.close()
 
 
+def _csv_text(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"      # Excel saves "Unicode Text" as UTF-16
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError:
+        raise ValueError("could not read the CSV because it is not UTF-8: save it as UTF-8 and try again") from None
+
+
+def _csv_rows(text):
+    """Rows of a CSV, whichever separator it uses. Excel writes semicolons where the comma is the decimal mark."""
+    def read(separator):
+        # a line with nothing on it is spacing, not a record
+        return [row for row in csv.reader(io.StringIO(text, newline=""), delimiter=separator) if row]
+
+    named = re.match(r"sep=([^\r\n])\r?\n", text, re.IGNORECASE)       # a note to Excel, not a row
+    if named:
+        text = text[named.end():]
+        return read(named[1])
+    rows = read(",")
+    if len({len(row) for row in rows}) == 1 and len(rows[0]) > 1:
+        return rows
+    for separator in (";", "\t"):
+        others = read(separator)
+        # every row must agree, or the character is only part of the text
+        if others and len(others[0]) > 1 and len({len(row) for row in others}) == 1:
+            return others
+    return rows
+
+
 def _load_tabular(path, sheet=""):
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     if ext == "xlsx":
@@ -67,11 +104,7 @@ def _load_tabular(path, sheet=""):
         finally:
             wb.close()
     if ext == "csv":
-        try:
-            with open(path, encoding="utf-8-sig", newline="") as f:
-                return "Sheet1", list(csv.reader(f))
-        except UnicodeDecodeError:
-            raise ValueError("could not read the CSV because it is not UTF-8: save it as UTF-8 and try again")
+        return "Sheet1", _csv_rows(_csv_text(path))
     return None, None
 
 
@@ -148,10 +181,12 @@ def invoke(params):
         if to == "json":
             out = os.path.join(out_dir, "converted.json")
             if rows:
-                headers = [str(h) if h is not None else f"col_{i}" for i, h in enumerate(rows[0])]
+                headers = [f"col_{i}" if h in (None, "") else str(h) for i, h in enumerate(rows[0])]
                 if len(set(headers)) != len(headers) or any(len(r) > len(headers) for r in rows[1:]):
                     raise ValueError("JSON export requires a unique column name for every column")
-                records = [dict(zip(headers, r)) for r in rows[1:]]
+                # a short row still has every column, and an empty one is spacing
+                records = [dict(zip(headers, list(r) + [None] * (len(headers) - len(r))))
+                           for r in rows[1:] if any(v is not None for v in r)]
                 payload = {"sheet": sheet_name, "rows": records}
             elif rows is not None:
                 payload = {"sheet": sheet_name, "rows": rows}
@@ -177,7 +212,7 @@ def invoke(params):
             if rows is not None:
                 buf = io.StringIO()
                 for row in rows:
-                    buf.write("\t".join("" if v is None else str(v) for v in row) + "\n")
+                    buf.write("\t".join(_one_line(v).replace("\t", " ") for v in row) + "\n")
                 text = buf.getvalue()
             else:
                 text = _extract_markdown(src)

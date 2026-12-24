@@ -28,17 +28,52 @@ def _upright(path, folder):
     return copy
 
 
+def _cutout(path):
+    """The picture with its transparency, or None when it has none to show."""
+    try:
+        with Image.open(path) as im:
+            if not im.has_transparency_data:
+                return None
+            rgba = im.convert("RGBA")
+    except (OSError, Image.DecompressionBombError):
+        return None
+    return rgba if rgba.getchannel("A").getextrema()[0] < 255 else None
+
+
+def _trace_black_and_white(source, target, config, folder):
+    """In black and white vtracer also traces the colours hidden under transparent pixels, so give it paper instead."""
+    cutout = _cutout(source)
+    if cutout is None:
+        return vtracer.convert_file(source, target, config)
+    flat = os.path.join(folder, "flat.png")
+    paper = Image.new("RGBA", cutout.size, "white")
+    Image.alpha_composite(paper, cutout).convert("RGB").save(flat)
+    vtracer.convert_file(flat, target, config)
+    with open(target, encoding="utf-8") as f:
+        if "<path" in f.read():
+            return
+    # Light artwork, such as a white logo, cannot be seen on white: trace its shape.
+    alpha = cutout.getchannel("A")
+    threshold = max(1, (alpha.getextrema()[1] + 1) // 2)
+    alpha.point(lambda a: 0 if a >= threshold else 255).convert("RGB").save(flat)
+    vtracer.convert_file(flat, target, config)
+
+
 def trace(params):
     s = params.get("settings", {})
-    source = _upright(params["inputs"]["image"]["path"], params["output_dir"])
-    target = os.path.join(params["output_dir"], "vector.svg")
+    folder = params["output_dir"]
+    source = _upright(params["inputs"]["image"]["path"], folder)
+    target = os.path.join(folder, "vector.svg")
     config = vtracer.Config(
         clustering="binary" if s["palette"] == "black-and-white" else "color-cluster",
         mode=CURVES[s["curves"]],
         filter_speckle=s["ignore_specks"],
         color_precision=s["color_detail"],
     )
-    vtracer.convert_file(source, target, config)
+    if s["palette"] == "black-and-white":
+        _trace_black_and_white(source, target, config, folder)
+    else:
+        vtracer.convert_file(source, target, config)
     with open(target, encoding="utf-8") as f:
         svg = f.read()
     size = re.search(r'width="(\d+)" height="(\d+)"', svg)

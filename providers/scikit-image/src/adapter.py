@@ -6,6 +6,7 @@ import sys
 import numpy as np
 import skimage
 from PIL import ExifTags, Image
+from scipy import ndimage
 from skimage import color, feature, filters, io, measure, metrics, restoration, transform, util
 
 PROVIDER = "scikit-image"
@@ -21,14 +22,24 @@ UPRIGHT = {
 }
 
 
+def _read(path):
+    """The pixels, or those of the first picture when the file holds an animation or several pages."""
+    with Image.open(path) as im:
+        if getattr(im, "n_frames", 1) > 1:
+            if im.mode in ("P", "PA") or "transparency" in im.info:
+                im = im.convert("RGBA" if im.has_transparency_data else "RGB")
+            return np.asarray(im), True
+    return io.imread(path), False
+
+
 def _load_rgb(path):
-    arr = io.imread(path)
+    arr, several = _read(path)
     alpha = turn = None
     if arr.ndim == 2 or (arr.ndim == 3 and arr.dtype == np.uint8):
         with Image.open(path) as im:
             if im.mode == "CMYK":  # four channels, but the last is black ink, not alpha
                 arr = np.asarray(im.convert("RGB"))
-            elif "transparency" in im.info:
+            elif "transparency" in im.info and not several:
                 if im.format == "PNG" and im.mode in ("L", "I;16"):
                     # Pillow expands 2/4-bit gray pixels to bytes, but leaves the key unscaled.
                     scale = {"L;2": 85, "L;4": 17}.get(im.png.im_rawmode, 1)
@@ -51,6 +62,16 @@ def _load_rgb(path):
     return util.img_as_float(rgb), None if alpha is None else util.img_as_float(alpha)
 
 
+def _spread(rgb, alpha):
+    """Continue the visible colours under fully transparent pixels, whose hidden colour must not reach the result."""
+    if alpha is None or alpha.min() > 0:
+        return rgb
+    if not alpha.any():
+        return np.zeros_like(rgb)
+    nearest = ndimage.distance_transform_edt(alpha == 0, return_distances=False, return_indices=True)
+    return rgb[tuple(nearest)]
+
+
 def _profile(path):
     """The colour profile to keep with the result. Only an RGB one describes the pixels these filters return."""
     with Image.open(path) as im:
@@ -69,7 +90,7 @@ def _save_png(arr, alpha, out_dir, name="image", icc=None):
 
 
 def analyze_sharpness(inp, s, out_dir):
-    rgb, _ = _load_rgb(inp)
+    rgb = _spread(*_load_rgb(inp))
     gray = color.rgb2gray(rgb)
     with np.errstate(invalid="ignore"):
         blur_score = float(measure.blur_effect(gray))
@@ -93,6 +114,7 @@ def analyze_sharpness(inp, s, out_dir):
 
 def filter_denoise(inp, s, out_dir):
     rgb, alpha = _load_rgb(inp)
+    rgb = _spread(rgb, alpha)
     method = s.get("method", "tv")
     strength = float(s.get("strength", 0.1))
     if method == "bilateral":
@@ -110,17 +132,24 @@ def filter_denoise(inp, s, out_dir):
 
 
 def filter_edge_detect(inp, s, out_dir):
-    rgb, _ = _load_rgb(inp)
-    gray = color.rgb2gray(rgb)
+    rgb, alpha = _load_rgb(inp)
+    # A cutout has two kinds of edge: those between its colours, and its own outline.
+    gray = color.rgb2gray(_spread(rgb, alpha))
     method = s.get("method", "canny")
     if method == "sobel":
         edges = filters.sobel(gray)
+        if alpha is not None:
+            # Extended colours can meet in a transparent gap. Only the outline belongs there.
+            edges = np.maximum(edges * alpha, filters.sobel(alpha))
         mx = float(edges.max())
         if mx > 0:
             edges = edges / mx
     else:
         sigma = float(s.get("sigma", 1.5))
-        edges = feature.canny(gray, sigma=sigma).astype(np.float64)
+        edges = feature.canny(gray, sigma=sigma)
+        if alpha is not None:
+            edges = (edges & (alpha > 0)) | feature.canny(alpha, sigma=sigma)
+        edges = edges.astype(np.float64)
     return _save_png(edges, None, out_dir, name="edges")
 
 
@@ -146,8 +175,12 @@ def geometry_perspective(inp, s, out_dir):
     if not tform.estimate(dst, src):
         raise ValueError("could not estimate perspective transform from corners")
     if alpha is not None:
-        rgb = np.dstack([rgb, alpha])
+        # weight colours by opacity while pixels are mixed, or hidden colours show along every edge
+        rgb = np.dstack([rgb * alpha[..., None], alpha])
     warped = transform.warp(rgb, tform, output_shape=(out_h, out_w), preserve_range=True)
+    if alpha is not None:
+        opacity = warped[..., 3:]
+        warped[..., :3] = np.divide(warped[..., :3], opacity, out=np.zeros_like(warped[..., :3]), where=opacity > 1e-6)
     return _save_png(warped, None, out_dir, icc=_profile(inp))
 
 
