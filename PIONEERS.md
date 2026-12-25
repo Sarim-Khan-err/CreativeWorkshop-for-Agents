@@ -6,6 +6,7 @@ below. This page is generated from the tools in `providers/` by running `.venv/b
 | | Pioneer | Project | License | Powers |
 |---|---|---|---|---|
 | <img src="https://github.com/ArtifexSoftware.png?size=80" width="40" height="40" alt=""> | [ArtifexSoftware](https://github.com/ArtifexSoftware) | [pdf2docx](https://github.com/ArtifexSoftware/pdf2docx) 0.5.13 | MIT | `document.convert.pdf-to-docx` |
+| <img src="https://github.com/blender.png?size=80" width="40" height="40" alt=""> | [blender](https://github.com/blender) | [blender](https://github.com/blender/blender) 5.3.1 | GPL-3.0-or-later | `3d.render.frames`<br>`3d.render.still` |
 | <img src="https://github.com/colour-science.png?size=80" width="40" height="40" alt=""> | [colour-science](https://github.com/colour-science) | [colour](https://github.com/colour-science/colour) 0.4.7 | BSD-3-Clause | `color.lut.convert`<br>`color.lut.create`<br>`image.adjust.apply-lut` |
 | <img src="https://github.com/contentauth.png?size=80" width="40" height="40" alt=""> | [contentauth](https://github.com/contentauth) | [c2pa-python](https://github.com/contentauth/c2pa-python) 0.39.2 | Apache-2.0 | `media.provenance.sign`<br>`media.provenance.verify` |
 | <img src="https://github.com/danielgatis.png?size=80" width="40" height="40" alt=""> | [danielgatis](https://github.com/danielgatis) | [rembg](https://github.com/danielgatis/rembg) u2netp-v0.0.0 | MIT | `image.background.remove`<br>`image.geometry.crop-to-subject`<br>`image.segment.subject` |

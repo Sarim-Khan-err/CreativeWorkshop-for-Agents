@@ -1,0 +1,8 @@
+recipe: 3d.render.turntable
+version: 1.0.0
+summary: Make a turntable video (MP4) of a 3D model turning once around in soft studio light.
+input: Mesh
+output: Video
+steps:
+  - 3d.render.frames: { frames: 60, background: "#ffffff" }
+  - video.frames.assemble: { fps: 24 }

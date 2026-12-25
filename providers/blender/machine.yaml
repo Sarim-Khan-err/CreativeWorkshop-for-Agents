@@ -1,0 +1,29 @@
+machine: blender
+kind: provider
+implements: provider-protocol@1
+summary: Blender without its window, rendering 3D models with the Cycles path tracer on the CPU. A download of about 400 MB.
+
+upstream:
+  repo: https://github.com/blender/blender
+  package: pypi:bpy
+  version: "5.3.1"
+  license: GPL-3.0-or-later
+  forms: [library, cli]
+integration: library
+
+runtime:
+  type: venv
+  python: "3.13"
+  requirements: requirements.txt
+  network: none
+entry: src/adapter.py
+fusable: false
+
+bindings:
+  - 3d.render.frames@1
+  - 3d.render.still@1
+
+version: 0.1.0
+status: experimental
+license: Apache-2.0
+maintainers: []

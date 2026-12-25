@@ -1,0 +1,15 @@
+capability: 3d.render.frames
+version: 1.0.0
+summary: Render a 3D model turning once around to numbered PNG frames in a ZIP archive that loop without a jump.
+inputs:
+  mesh: { type: Mesh, primary: true }
+outputs:
+  frames: { type: Archive, primary: true }
+settings:
+  frames:     { type: integer, minimum: 2, maximum: 360, default: 60, description: "pictures for one full turn" }
+  width:      { type: integer, minimum: 16, maximum: 2048, default: 512, description: "width in pixels" }
+  height:     { type: integer, minimum: 16, maximum: 2048, default: 512, description: "height in pixels" }
+  background: { type: string, default: "#ffffff", description: "background hex colour or transparent" }
+  shadow:     { type: boolean, default: true, description: "a soft shadow on the ground under the model" }
+  up:         { type: string, enum: [auto, y, z], default: auto, description: "which way is up in the file (auto takes z for STL and PLY, y for the rest); change it if the model lies on its side" }
+deterministic: true

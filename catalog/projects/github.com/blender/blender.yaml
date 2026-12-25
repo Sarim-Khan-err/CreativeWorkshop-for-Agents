@@ -15,12 +15,12 @@ activity:
   last_push: '2026-12-18'
   latest_release: v5.3.1 (tag)
   archived: false
-status: triaged
+status: integrated
 selected_for:
 - 3d.format.convert
 - 3d.mesh.remesh
+- 3d.render.frames
 - 3d.render.still
-- 3d.render.thumbnail
 - 3d.render.turntable
 - 3d.texture.bake
 - 3d.uv.unwrap
@@ -31,4 +31,5 @@ could_add:
 - 3d.mesh.repair
 notes: '3d-animation: Broadest 3D tool: reads/writes FBX and USD, renders, unwraps, bakes and remeshes
   headless via blender -b -P'
-risks: 'GPL: run only as a separate process (blender -b); large install (~1 GB); GPU optional for Cycles'
+risks: 'GPL: run only as a separate process (blender -b); large install (~1 GB); GPU optional for Cycles.
+  On Linux the bpy wheel has no Draco library and needs the X11 and GL system libraries'
