@@ -708,7 +708,15 @@ def _keep_style(doc, field, flags, size):
 
 def _spills(doc, field):
     """Whether some of the drawn text falls outside the field, where readers cut it off without a word."""
-    width, height = _size(doc, field)
+    width, _ = _size(doc, field)
+    # MuPDF can use a second, narrower clip inside the field for fallback fonts.
+    # Both rectangles share the same horizontal axis in the upright appearance.
+    left, right = 1, width - 1
+    stream = doc.xref_stream(_look(doc, field))
+    for x, w in re.findall(rb"(-?[\d.]+) -?[\d.]+ ([\d.]+) [\d.]+ re\s+W\s+n", stream):
+        # Right-to-left glyph positioning can round a few hundredths of a point below the inset.
+        left = max(left, float(x) - 0.05)
+        right = min(right, float(x) + float(w))
     deep = 0.45 if _by_fallback(doc, field) else 0.22       # how far letters reach below their line, as a part of the size
     with fitz.open() as scratch:        # on a page of its own the text is upright, and nothing is cut off
         page = scratch.new_page()
@@ -722,14 +730,27 @@ def _spills(doc, field):
         scratch.xref_set_key(page.xref, "Contents", f"{contents} 0 R")
         for span in scratch[0].get_texttrace():
             for code, _, (x, y), box in span["chars"]:
-                if not chr(code).isspace() and (min(x, box[0]) < 1 or max(x, box[2]) > width - 1
+                if not chr(code).isspace() and (min(x, box[0]) < left or max(x, box[2]) > right
                                                 or page.rect.height - y < 1 + deep * span["size"]):
                     return True
     return False
 
 
-def _shrink_to_fit(doc, field):
-    while _spills(doc, field):
+def _center_single_line(doc, field):
+    """Center a fallback line after layout. A wrapped answer still needs a smaller font."""
+    look = _look(doc, field)
+    stream = doc.xref_stream(look)
+    if len(set(re.findall(rb"1 0 0 -1 \S+ (\S+) Tm", stream))) > 1:
+        return False
+    height = _size(doc, field)[1]
+    up = (height - 1.35 * field.text_fontsize) / 2 - 2
+    doc.update_stream(look, re.sub(rb"(\n1 0 0 -1 \S+) \S+ cm", lambda m: b"%s %.3f cm" % (m[1], height - up),
+                                   stream, count=1))
+    return True
+
+
+def _shrink_to_fit(doc, field, *, center=False):
+    while (center and not _center_single_line(doc, field)) or _spills(doc, field):
         if field.text_fontsize and field.text_fontsize <= 4:
             raise ValueError(f"the answer for {field.field_name!r} cannot fit. Use shorter text, or more lines if the field allows them")
         field.text_fontsize = max(4, (field.text_fontsize or 12) * 0.9)
@@ -758,26 +779,16 @@ def _draw_text(doc, field, value):
             if size and fit < size:
                 field.text_fontsize = fit
                 field.update()
-                _keep_style(doc, field, flags, size)
+            # Font metrics can underestimate the actual width, especially for accents.
+            _shrink_to_fit(doc, field)
+            _keep_style(doc, field, flags, size)
         return
     # letters reach about 0.9 of the size above the line they stand on and 0.45 below it
     field.text_fontsize = size or 12 if several else max(4, min(size or 12, (height - 2.5) / 1.35))
     if fallback:
         field.field_flags = flags | fitz.PDF_TX_FIELD_IS_MULTILINE
     field.update()
-    if several or not fallback:
-        _shrink_to_fit(doc, field)
-    else:
-        while len(set(re.findall(rb"1 0 0 -1 \S+ (\S+) Tm", doc.xref_stream(_look(doc, field))))) > 1:
-            if field.text_fontsize <= 4:
-                raise ValueError(f"the answer for {field.field_name!r} cannot fit. Use shorter text")
-            field.text_fontsize = max(4, field.text_fontsize * 0.9)
-            field.update()
-        # it was laid out from the top of the box, and one line belongs in the middle
-        up = (height - 1.35 * field.text_fontsize) / 2 - 2
-        look = _look(doc, field)
-        doc.update_stream(look, re.sub(rb"(\n1 0 0 -1 \S+) \S+ cm", lambda m: b"%s %.3f cm" % (m[1], height - up),
-                                       doc.xref_stream(look), count=1))
+    _shrink_to_fit(doc, field, center=fallback and not several)
     _keep_style(doc, field, flags, size)
 
 

@@ -947,6 +947,37 @@ class FillFormTests(AdapterTestCase):
             pix = doc[0].get_pixmap(dpi=144, clip=fitz.Rect(box), colorspace=fitz.csGRAY)
         return Image.frombytes("L", (pix.width, pix.height), pix.samples).rotate(-turn, expand=True)
 
+    def test_fill_keeps_every_letter_inside_narrow_single_line_fields(self):
+        box = (50, 50, 130, 72)
+        for size in (12, 0):
+            form = self.one_field(box, text_fontsize=size)
+            for value in ("café" * 8, "Łódź" * 4, "محمد" * 5):
+                with self.subTest(value=value, size=size):
+                    path = self.filled({"name": value}, form)["path"]
+                    with fitz.open(path) as doc:
+                        page = doc[0]
+                        field = next(page.widgets())
+                        self.assertEqual((field.field_value, field.text_fontsize), (value, size))
+                        # Arabic text may be shaped and reordered in the appearance.
+                        self.assertEqual(len(page.get_text(clip=field.rect).strip()), len(value))
+            for value in ("café" * 30, "محمد" * 30):
+                with self.subTest(value=value, size=size):
+                    self.assertIn("cannot fit", self.fill({"name": value}, form)["error"]["message"])
+
+    def test_fill_checks_the_inner_clip_for_fallback_fonts(self):
+        value = "Łódź" * 4
+        for size in (12, 0):
+            with self.subTest(size=size):
+                small = self.one_field((50, 50, 90, 80), text_fontsize=size)
+                self.assertIn("cannot fit", self.fill({"name": value}, small)["error"]["message"])
+                larger = self.one_field((50, 50, 91, 80), text_fontsize=size)
+                path = self.filled({"name": value}, larger)["path"]
+                with fitz.open(path) as doc:
+                    page = doc[0]
+                    field = next(page.widgets())
+                    self.assertEqual(page.get_text(clip=field.rect).strip(), value)
+                    self.assertEqual(field.text_fontsize, size)
+
     def test_fill_draws_the_same_text_in_sideways_fields(self):
         upright, sideways = (50, 100, 250, 122), (50, 100, 72, 300)
         for text in ("\u0633\u0627\u0631\u0645 \u062e\u0627\u0646", "\u673a\u5bc6", "\u0141ukasz", "Mohammad Sarim Khan"):
