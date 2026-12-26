@@ -52,6 +52,7 @@ FIRST = {
     "crop image": "image.geometry.crop",
     "black and white photo": ("image.adjust.grayscale", "image.adjust.threshold"),
     "image.filter.blur": "image.filter.blur",
+    "seamless background pattern": "color.generate.pattern",
 }
 NOT_BUILT = ("upscale image", "separate vocals", "translate a pdf", "convert docx to pdf")
 
