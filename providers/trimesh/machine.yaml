@@ -9,6 +9,10 @@ upstream:
   version: "5.2.5"
   license: MIT
   forms: [library]
+  also:
+    - repo: https://github.com/pyvista/fast-simplification
+      version: "0.2.0"
+      license: MIT
 integration: library
 
 runtime:

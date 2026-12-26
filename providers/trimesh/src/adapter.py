@@ -56,7 +56,11 @@ def _paint_as_texture(mesh):
 
 
 def _load_mesh(path):
-    scene = trimesh.load_scene(path)
+    return _flatten_scene(trimesh.load_scene(path))
+
+
+def _flatten_scene(scene):
+    """Bake node transforms into the vertices and keep the colours of each part."""
     parts = [part for part in scene.geometry.values() if isinstance(part, trimesh.Trimesh) and len(part.faces)]
     for part in parts:
         if part.visual.kind == "face":
@@ -239,6 +243,8 @@ def _scene_parts(scene):
 
 
 def _export_scene(scene, out_dir, fmt):
+    if fmt in ("ply", "stl"):
+        return _export_mesh(_flatten_scene(scene), out_dir, fmt)
     out = os.path.join(out_dir, f"mesh.{fmt}")
     options = {"embed_buffers": True} if fmt == "gltf" else {}
     scene.export(out, file_type=fmt, **options)
@@ -339,11 +345,6 @@ def mesh_decimate(inp, s, out_dir):
         new_scene.add_geometry(
             decimated, node_name=node_name, geom_name=node_name,
             transform=transform)
-
-    if fmt not in ("glb", "gltf", "obj"):
-        merged = trimesh.util.concatenate(
-            [g for g in new_scene.geometry.values()])
-        return _export_mesh(merged, out_dir, fmt)
 
     return _export_scene(new_scene, out_dir, fmt)
 

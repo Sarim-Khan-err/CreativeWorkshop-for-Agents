@@ -384,17 +384,31 @@ class TrimeshTests(unittest.TestCase):
             self.assertTrue((colors[x < -0.5][:, 2] > 200).all())
 
     def _two_part_scene(self, path="two.glb"):
-        parts = []
+        scene = trimesh.Scene()
         for x, color in ((0, [255, 0, 0, 255]), (3, [0, 0, 255, 255])):
             part = trimesh.creation.icosphere(subdivisions=3)
-            part.apply_translation([x, 0, 0])
             part.visual = trimesh.visual.TextureVisuals(
                 material=trimesh.visual.material.PBRMaterial(
                     baseColorFactor=color, metallicFactor=0.5, roughnessFactor=0.3))
-            parts.append(part)
+            scene.add_geometry(part, transform=trimesh.transformations.translation_matrix([x, 0, 0]))
         p = os.path.join(self.tmp, path)
-        trimesh.Scene(parts).export(p)
+        scene.export(p)
         return p
+
+    def test_decimate_bakes_node_transforms_into_flat_formats(self):
+        path = self._two_part_scene()
+        for fmt in ("ply", "stl"):
+            for keep in (0.25, 1.0):
+                with self.subTest(format=fmt, keep=keep):
+                    out = self.decimate(path, keep=keep, format=fmt)
+                    mesh = trimesh.load_mesh(out["path"])
+                    np.testing.assert_allclose(mesh.bounds, [[-1, -1, -1], [4, 1, 1]], atol=0.05)
+                    self.assertEqual(len(mesh.faces), out["props"]["faces"])
+                    if fmt == "ply":
+                        x = mesh.vertices[:, 0]
+                        colors = mesh.visual.vertex_colors[:, :3]
+                        self.assertTrue((colors[x < 1.5] == [255, 0, 0]).all())
+                        self.assertTrue((colors[x > 1.5] == [0, 0, 255]).all())
 
     def test_decimate_scene_keeps_parts_and_materials(self):
         path = self._two_part_scene()
