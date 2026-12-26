@@ -359,6 +359,28 @@ class SpeechTests(unittest.TestCase):
             self.assertEqual(f.read(), before)
         self.assertEqual(os.listdir(out), ["audio.wav"])
 
+    @unittest.skipIf(os.name == "nt", "on Windows the engine hands its reports to Windows and leaves no file")
+    def test_the_engine_leaves_no_usage_report(self):
+        # Without the switch it keeps a device number and a report to send in the home folder. It never does so when it sees
+        # that it runs in CI, so the program gets an environment of its own, as small as the one the workshop gives it.
+        home = os.path.join(self.tmp, "home")
+        os.mkdir(home)
+        request = {"id": 1, "method": "invoke", "params": {"capability": "audio.generate.speech@1", "inputs": {"text": {"path": self.save("Hello.")}},
+                                                           "settings": SETTINGS, "output_dir": self.tmp}}
+        done = subprocess.run([sys.executable, "-I", ADAPTER], input=json.dumps(request), capture_output=True, text=True, check=True,
+                              env={"PATH": "/usr/bin:/bin", "HOME": home})
+        self.assertIn("audio", json.loads(done.stdout)["result"]["outputs"])
+        self.assertEqual([path for path, _, _ in os.walk(home) if "onnxruntime" in path], [])
+
+    def test_the_engine_is_told_not_to_report_before_the_voice_is_loaded(self):
+        # The setting covers Linux and macOS, the call covers Windows.
+        steps = mock.Mock()
+        with mock.patch.dict(os.environ, {"ORT_DISABLE_TELEMETRY": "0"}), mock.patch.dict(sys.modules, onnxruntime=steps):
+            adapter._network()
+            self.assertEqual(os.environ["ORT_DISABLE_TELEMETRY"], "1")
+        names = [call[0] for call in steps.method_calls]
+        self.assertLess(names.index("disable_telemetry_events"), names.index("InferenceSession"))
+
     def test_a_bad_request_does_not_stop_the_next(self):
         good = {"id": 5, "method": "invoke", "params": {"capability": "audio.generate.speech@1", "inputs": {"text": {"path": self.save("Hello.")}},
                                                         "settings": SETTINGS, "output_dir": self.tmp}}
