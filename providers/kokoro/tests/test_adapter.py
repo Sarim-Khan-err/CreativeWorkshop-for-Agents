@@ -103,6 +103,11 @@ class WordTests(unittest.TestCase):
                   "one thousand two hundred fifty pounds and fifty pence, zero dollars, twenty euros")
         self.same("US$5", "US five dollars")
 
+    def test_comma_after_grouped_amount_stays_outside_the_amount(self):
+        self.same("We raised $5,000, then stopped.", "We raised five thousand dollars, then stopped.")
+        self.same("With $1,200,000, we can start.", "With one million two hundred thousand dollars, we can start.")
+        self.same("It cost £1,250.50, plus tax.", "It cost one thousand two hundred fifty pounds and fifty pence, plus tax.")
+
     def test_decimals_and_times_in_other_languages(self):
         for language, comma, point in (("es", "coma", "punto"), ("fr", "virgule", "point"), ("it", "virgola", "punto"), ("pt-br", "vírgula", "ponto")):
             self.same("12,5", f"12 {comma} 5", language)
@@ -244,6 +249,14 @@ class WordTests(unittest.TestCase):
                 self.assertEqual(words.clean(text, "en-us"), expected)
                 for end in ("\r\n", "\r"):       # as Windows and old Macs end a line
                     self.assertEqual(words.clean(re.sub("\r\n?|\n", end, text), "en-us"), expected)
+
+    def test_comparison_signs_reach_the_reader_at_line_boundaries(self):
+        self.assertEqual(words.clean(">5 means high", "en-us"), [">5 means high"])
+        for sign in "<>":
+            with self.subTest(sign=sign):
+                self.assertEqual(words.clean(f"5\n{sign}\n10", "en-us"), [f"5 {sign} 10"])
+                with self.assertRaisesRegex(words.Unreadable, sign):
+                    self.sounds(f"5\n{sign}\n10")
 
     def test_long_scripts_are_split_without_losing_a_sound(self):
         sentence = "ðə kwˈɪk bɹˈWn fˈɑks."

@@ -47,7 +47,7 @@ SHORT = {               # short forms, and how they are said
         (r"\b(\d{1,2})\.(\d\d)(?= ?[ap]\.?m\b)", r"\1:\2"),
         (r"%[-–](?=\d)", "% to "), (r"^([^\"]*\d)\"(?=[^\"]*$)", r"\1 inch"),
         (r"(?<=\d)/(?=(?:second|minute|hour|night|day|week|month|year|person|user)\b)", " per "),
-        (r"(?<![\d,])(?!\d{1,3}(?:,\d{2,3})*,\d{3}(?![\d,]))\d+(?:,\d+)+", lambda m: m[0].replace(",", ", ")),
+        (r"(?<![\d,])(?!\d{1,3}(?:,\d{2,3})*,\d{3}(?!\d|,\d))\d+(?:,\d+)+", lambda m: m[0].replace(",", ", ")),
     ],
     "es": [
         (r"\bSr\.", "señor"), (r"\bSra\.", "señora"), (r"\bSrta\.", "señorita"), (r"\bDr\.", "doctor"), (r"\bDra\.", "doctora"),
@@ -107,6 +107,8 @@ def clean(text, language):
             kept.append(letter)
     text = "".join(map(_simpler, kept))
     text = re.sub(r"(?<![\w*~`])(\*{1,3}|~~|`+)(?=\S)(.+?)(?<=\S)\1(?![\w*~`])", r"\2", text)      # the marks of Markdown
+    # A comparison on its own line still connects the surrounding numbers.
+    text = re.sub(r"(?<=\d) *\n *([<>]=?) *\n *(?=\d)", r" \1 ", text)
     for word in text.split():
         for letter in word:
             if letter.isalpha() and not _belongs(letter, language):
@@ -131,7 +133,9 @@ def _paragraphs(text):
     """A line break ends a paragraph, unless a sentence simply runs on in the next line."""
     parts = [""]
     for line in text.split("\n"):
-        line = re.sub(r"^\s*(?:>\s?)*(?:[-*•–]\s+|#+\s+|(?<=>)|(?<=>\s))", "\0", line).strip(" ")
+        # A quote marker needs whitespace or the end of the line. Keep expressions like >5.
+        line = re.sub(r"^\s*(?:>+(?:\s+|$))+", "\0", line)
+        line = re.sub(r"^\0?\s*(?:[-*•–]\s+|#+\s+)", "\0", line).strip(" ")
         if not line or line == "\0":
             parts.append("")
         elif parts[-1] and line[0].islower() and parts[-1][-1] not in ENDS + ":":
