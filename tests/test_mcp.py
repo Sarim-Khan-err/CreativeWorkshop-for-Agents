@@ -9,9 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "assembly"))
+import compose as compose_mod  # noqa: E402
 from compose import compose  # noqa: E402
 
 ASSEMBLY = os.path.join(ROOT, "assembly", "mcp.yaml")
@@ -26,6 +30,31 @@ class Protocol(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.mcp = compose(ASSEMBLY)["interface"]
+
+    def test_argument_checker_accepts_numbers_and_rejects_booleans(self):
+        mod = compose_mod._load(os.path.join(ROOT, "interfaces", "interface-mcp"),
+                                {"machine": "interface-mcp", "entry": "src/machine.py"})
+        schema = mod._obj({"ratio": {"type": "number", "minimum": 0, "maximum": 10}})
+        mod._check({"ratio": 2.5}, schema)
+        mod._check({"ratio": 2}, mod._obj({"ratio": {"type": "integer", "minimum": 0}}))
+        for bad in (True, -1, 11, "2.5"):
+            with self.subTest(bad=bad), self.assertRaises(mod.ToolError):
+                mod._check({"ratio": bad}, schema)
+
+    def test_registration_does_not_wait_for_the_catalog(self):
+        catalog = os.path.join(ROOT, "spec", "media-types", "types.yaml")
+        with mock.patch.dict(os.environ, CW_DEFER_CATALOG="1"), mock.patch("builtins.open", wraps=open) as opened:
+            def reads():
+                return sum(call.args[:1] == (catalog,) for call in opened.call_args_list)
+
+            server = compose(ASSEMBLY)["interface"]
+            self.assertIn("result", server.handle(request(1, "initialize")))
+            self.assertEqual(len(server.handle(request(2, "tools/list"))["result"]["tools"]), 5)
+            self.assertEqual(reads(), 0)
+            for ident in (3, 4):
+                reply = server.handle(request(ident, "tools/call", {"name": "search", "arguments": {"query": "blur"}}))
+                self.assertIn("image.filter.blur", str(reply["result"]["structuredContent"]))
+                self.assertEqual(reads(), 1)
 
     def test_handshake_negotiates_version_and_declares_tools(self):
         reply = self.mcp.handle(request(1, "initialize", {"protocolVersion": "2025-03-26"}))["result"]
@@ -83,6 +112,37 @@ class Tools(unittest.TestCase):
     def call(self, name, **arguments):
         reply = self.mcp.handle(request(1, "tools/call", {"name": name, "arguments": arguments}))["result"]
         return reply["structuredContent"], reply["isError"]
+
+    def test_describe_handles_a_required_input_without_file_extensions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.makedirs(os.path.join(folder, "test"))
+            with open(os.path.join(folder, "test", "bundle.yaml"), "w", encoding="utf-8") as f:
+                f.write("recipe: test.bundle\nversion: 1.0.0\n"
+                        "inputs: { bundle: HostBundle, extra: HostBundle }\n"
+                        "outputs: { bundle: { type: HostBundle, from: $inputs.bundle } }\n"
+                        "steps:\n  scrub: { use: media.metadata.strip, in: $inputs.extra }\n")
+            with open(ASSEMBLY, encoding="utf-8") as f:
+                assembly = yaml.safe_load(f)
+            assembly["paths"]["recipes_dir"] = folder
+            fd, path = tempfile.mkstemp(suffix=".yaml")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    yaml.safe_dump(assembly, f)
+                data = compose(path)["interface"].describe("test.bundle")
+            finally:
+                os.remove(path)
+            self.assertIn("my-extra.bin", data["in_a_chain"])
+
+    def test_inspect_tolerates_properties_without_a_kind(self):
+        with tempfile.TemporaryDirectory() as folder:
+            props = os.path.join(folder, "props.json")
+            with open(props, "w", encoding="utf-8") as f:
+                json.dump({"width": 640, "height": 480}, f)
+            with mock.patch.object(self.mcp.pipeline, "run", return_value=[{"output": {"path": props}}]):
+                data, error = self.call("inspect", file="photo.png")
+            self.assertFalse(error)
+            self.assertEqual(data["type"], "Image")
+            self.assertEqual(data["properties"], {"width": 640, "height": 480})
 
     def test_search_by_words_and_by_type(self):
         data, error = self.call("search", query="blur")
@@ -267,6 +327,26 @@ class Tools(unittest.TestCase):
         self.assertFalse(error, data)
         self.assertEqual(data["type"], "Image")
         self.assertTrue(data["properties"])
+
+    def test_inspect_audio_video_and_pdf(self):
+        for folder, name, kind, expected in (
+            ("audio", "tone.wav", "Audio", {"sample_rate": 16000, "duration_sec": 2.0}),
+            ("video", "clip.mp4", "Video", {"width": 160, "height": 120}),
+            ("document", "sample.pdf", "Document", {"pages": 2}),
+        ):
+            with self.subTest(name=name):
+                shutil.copy(os.path.join(ROOT, "conformance", "fixtures", folder, name), self.work)
+                data, error = self.call("inspect", file=name)
+                self.assertFalse(error, data)
+                self.assertEqual(data["type"], kind)
+                self.assertNotIn("tags", data["properties"])
+                for key, value in expected.items():
+                    self.assertEqual(data["properties"][key], value)
+
+    def test_inspect_still_reports_unsupported_files(self):
+        path = os.path.join(ROOT, "conformance", "fixtures", "text", "sample.txt")
+        data, error = self.call("inspect", file=path)
+        self.assertEqual((error, data["code"]), (True, "inspect.unsupported"))
 
 
 class RealStdio(unittest.TestCase):

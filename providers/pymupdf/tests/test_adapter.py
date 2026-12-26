@@ -16,7 +16,7 @@ ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 PDF = os.path.join(ROOT, "conformance", "fixtures", "document", "sample.pdf")
 
 
-class PyMuPdfTests(unittest.TestCase):
+class AdapterTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
 
@@ -30,6 +30,8 @@ class PyMuPdfTests(unittest.TestCase):
                              text=True, encoding="utf-8", env=env).stdout
         return [json.loads(line) for line in out.splitlines()]
 
+
+class PyMuPdfTests(AdapterTestCase):
     def test_redacts_matching_text_permanently(self):
         res = self.call({"method": "invoke", "params": {
             "capability": "document.pdf.redact@1",
@@ -598,6 +600,539 @@ class PyMuPdfTests(unittest.TestCase):
         }} for cap in ("document.pdf.redact@1", "document.pdf.compress@1", "vector.convert.to-svg@1")))
         for reply in replies:
             self.assertIn("document.pdf.decrypt", reply["error"]["message"])
+
+
+class FillFormTests(AdapterTestCase):
+    """Values are checked twice: what the file stores, and what a reader sees on the page."""
+    BOXES = {"name": (150, 70, 400, 90), "auto": (150, 110, 400, 130), "notes": (150, 150, 400, 190),
+             "agree": (150, 200, 165, 215), "country": (150, 230, 300, 250), "size": (150, 260, 300, 300),
+             "locked": (150, 320, 400, 340), "code": (150, 350, 400, 370)}
+
+    def form(self, name="form.pdf"):
+        path = os.path.join(self.tmp, name)
+        kinds = {"agree": fitz.PDF_WIDGET_TYPE_CHECKBOX, "country": fitz.PDF_WIDGET_TYPE_COMBOBOX,
+                 "size": fitz.PDF_WIDGET_TYPE_LISTBOX}
+        with fitz.open() as doc:
+            page = doc.new_page()
+            for key, box in self.BOXES.items():
+                field = fitz.Widget()
+                field.field_type, field.field_name = kinds.get(key, fitz.PDF_WIDGET_TYPE_TEXT), key
+                field.rect, field.border_width, field.border_color = fitz.Rect(box), 1, (0, 0, 0)
+                field.text_fontsize = 0 if key == "auto" else 12
+                if key in ("country", "size"):
+                    field.choice_values = ["Pakistan", "Japan", "Peru"] if key == "country" else ["S", "M", "L", "XL", "XXL"]
+                field.field_value = {"agree": False, "country": "Pakistan", "size": "S", "locked": "fixed"}.get(key, "")
+                field.field_flags = {"notes": fitz.PDF_TX_FIELD_IS_MULTILINE, "locked": 1}.get(key, 0)
+                field.text_maxlen = 4 if key == "code" else 0
+                page.add_widget(field)
+            doc.save(path)
+        return path
+
+    def radio_form(self, states=("basic", "pro"), flags=49152):
+        """Two round buttons that share one field, which PyMuPDF cannot create by itself."""
+        path = os.path.join(self.tmp, "radio.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            parent, kids = doc.get_new_xref(), []
+            for n, state in enumerate(states):
+                looks = []
+                for drawing in (b"0 0 0 rg 4 4 7 7 re f", b" "):
+                    looks.append(doc.get_new_xref())
+                    doc.update_object(looks[-1], "<</Type/XObject/Subtype/Form/BBox[0 0 15 15]>>")
+                    doc.update_stream(looks[-1], drawing, new=True)
+                kids.append(doc.get_new_xref())
+                doc.update_object(kids[-1], f"<</Type/Annot/Subtype/Widget/Rect[50 {600 - n * 40} 65 {615 - n * 40}]/F 4/AS/Off"
+                                            f"/Parent {parent} 0 R/AP<</N<</{state.replace(" ", "#20")} {looks[0]} 0 R/Off {looks[1]} 0 R>>>>>>")
+            refs = " ".join(f"{kid} 0 R" for kid in kids)
+            doc.update_object(parent, f"<</FT/Btn/Ff {flags}/T(plan)/V/Off/Kids[{refs}]>>")
+            doc.xref_set_key(page.xref, "Annots", f"[{refs}]")
+            doc.xref_set_key(doc.pdf_catalog(), "AcroForm", f"<</Fields[{parent} 0 R]>>")
+            doc.save(path)
+        return path
+
+    def fill(self, data, form=None, settings=None):
+        answers = os.path.join(tempfile.mkdtemp(dir=self.tmp), "answers.json")
+        with open(answers, "w", encoding="utf-8") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+        return self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.fill-form@1", "settings": settings or {}, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {"document": {"path": form or self.form()}, "data": {"path": answers}}}})[0]
+
+    def filled(self, data, form=None, settings=None):
+        res = self.fill(data, form, settings)
+        self.assertNotIn("error", res)
+        return res["result"]["outputs"]["document"]
+
+    def stored(self, path):
+        with fitz.open(path) as doc:
+            return {w.field_name: w.field_value for page in doc for w in page.widgets()}
+
+    def ink(self, path, key):
+        """Rows of the picture, in points from the top of the box, that have ink inside the border."""
+        with fitz.open(path) as doc:
+            box = fitz.Rect(self.BOXES[key]) + (2, 2, -2, -2)
+            pix = doc[0].get_pixmap(dpi=144, clip=box, colorspace=fitz.csGRAY)
+            return [y / 2 for y in range(pix.height) if min(pix.samples[y * pix.stride:(y + 1) * pix.stride]) < 128]
+
+    def seen(self, path, key):
+        with fitz.open(path) as doc:
+            return doc[0].get_text(clip=fitz.Rect(self.BOXES[key])).strip()
+
+    def test_fill_text_checkbox_and_choices(self):
+        out = self.filled({"name": "Ayesha Khan", "notes": "Line one\nLine two", "agree": True, "country": "Japan", "code": 42})
+        self.assertEqual(out["props"]["filled"], 5)
+        stored = self.stored(out["path"])
+        self.assertEqual((stored["name"], stored["country"], stored["code"]), ("Ayesha Khan", "Japan", "42"))
+        self.assertEqual((stored["locked"], stored["size"]), ("fixed", "S"))
+        for key, text in (("name", "Ayesha Khan"), ("notes", "Line one\nLine two"), ("country", "Japan"), ("code", "42")):
+            self.assertEqual(self.seen(out["path"], key), text)
+        self.assertTrue(self.ink(out["path"], "agree"))
+        off = self.filled({"agree": False}, form=out["path"])
+        self.assertFalse(self.ink(off["path"], "agree"))
+
+    def test_fill_draws_other_scripts_whole_and_inside_the_box(self):
+        for key in ("name", "auto", "notes"):
+            for text in ("\u0633\u0627\u0631\u0645 \u062e\u0627\u0646", "\u673a\u5bc6", "Zo\u00eb \u0141ukasz"):
+                with self.subTest(key=key, text=text):
+                    path = self.filled({key: text})["path"]
+                    self.assertEqual(self.stored(path)[key], text)
+                    rows = self.ink(path, key)
+                    self.assertGreater(len(rows) / 2, 5)
+                    self.assertGreater(rows[0], 0)
+                    self.assertLess(rows[-1], 15.5)
+                    with fitz.open(path) as doc:
+                        field = next(w for w in doc[0].widgets() if w.field_name == key)
+                        self.assertEqual(field.field_flags, fitz.PDF_TX_FIELD_IS_MULTILINE if key == "notes" else 0)
+
+    def test_fill_does_not_cut_other_scripts_in_a_low_box(self):
+        for height in (12, 14, 17, 40):
+            path = os.path.join(self.tmp, f"low{height}.pdf")
+            with fitz.open() as doc:
+                field = fitz.Widget()
+                field.field_type, field.field_name, field.text_fontsize = fitz.PDF_WIDGET_TYPE_TEXT, "name", 12
+                field.rect = fitz.Rect(50, 100, 250, 100 + height)
+                doc.new_page().add_widget(field)
+                doc.save(path)
+            for text in ("\u0639\u0627\u0626\u0634\u06c1 \u062e\u0627\u0646", "\u673a\u5bc6", "\u0141ukasz gy"):
+                with self.subTest(height=height, text=text), fitz.open(self.filled({"name": text}, path)["path"]) as doc:
+                    pix = doc[0].get_pixmap(dpi=288, clip=(50, 100, 250, 100 + height), colorspace=fitz.csGRAY)
+                    rows = [y / 4 for y in range(pix.height) if min(pix.samples[y * pix.stride:(y + 1) * pix.stride]) < 200]
+                    # text that reaches the edge of the drawing area, 1 point inside the box, has been cut
+                    self.assertGreater(rows[0], 1)
+                    self.assertLess(rows[-1], height - 1.25)
+                    self.assertLess(abs(rows[0] + rows[-1] - height), 5)
+
+    def test_fill_list_shows_which_items_are_chosen(self):
+        for choice in ("M", "XXL"):        # the second one is further down than the box can show
+            with self.subTest(choice=choice):
+                path = self.filled({"size": choice})["path"]
+                self.assertEqual(self.stored(path)["size"], choice)
+                self.assertIn(choice, self.seen(path, "size").split())
+                with fitz.open(path) as doc:
+                    word = next(w for w in doc[0].get_text("words") if w[4] == choice)
+                    pix = doc[0].get_pixmap(dpi=72, clip=fitz.Rect(250, word[1] + 4, 260, word[3] - 4))
+                    self.assertLess(pix.pixel(2, 2)[0], 230)
+
+    def test_fill_list_marks_choices_in_other_scripts(self):
+        path = os.path.join(self.tmp, "cities.pdf")
+        cities = ["\u0644\u0627\u06c1\u0648\u0631", "\u0141\u00f3d\u017a", "\u06a9\u0631\u0627\u0686\u06cc", "Paris", "\u0645\u0644\u062a\u0627\u0646"]
+        with fitz.open() as doc:
+            field = fitz.Widget()
+            field.field_type, field.field_name, field.rect = fitz.PDF_WIDGET_TYPE_LISTBOX, "size", fitz.Rect(self.BOXES["size"])
+            field.choice_values, field.text_fontsize = cities, 12
+            doc.new_page().add_widget(field)
+            doc.save(path)
+        for city in cities:
+            with self.subTest(city=city), fitz.open(self.filled({"size": city}, path)["path"]) as doc:
+                pix = doc[0].get_pixmap(dpi=72, clip=(280, 261, 281, 299))
+                marked = [y for y in range(pix.height) if pix.pixel(0, y)[0] < 230]
+                self.assertGreater(len(marked), 8)
+                area = (150, 261 + marked[0], 298, 262 + marked[-1])
+                self.assertLess(min(doc[0].get_pixmap(dpi=144, clip=area, colorspace=fitz.csGRAY).samples), 80)
+                field = next(doc[0].widgets())
+                self.assertEqual((field.choice_values, field.field_value, field.text_fontsize), (cities, city, 12))
+
+    def test_fill_picks_one_radio_button(self):
+        form = self.radio_form()
+        for choice, on, off in (("basic", 0, 1), ("pro", 1, 0)):
+            with self.subTest(choice=choice):
+                path = self.filled({"plan": choice}, form)["path"]
+                with fitz.open(path) as doc:
+                    buttons = list(doc[0].widgets())
+                    states = [doc.xref_get_key(w.xref, "AS")[1] for w in buttons]
+                    self.assertEqual((states[on], states[off]), (f"/{choice}", "/Off"))
+                    parent = int(doc.xref_get_key(buttons[0].xref, "Parent")[1].split()[0])
+                    self.assertEqual(doc.xref_get_key(parent, "V"), ("name", f"/{choice}"))
+        self.assertIn("basic, pro", self.fill({"plan": "gold"}, form)["error"]["message"])
+
+    def test_fill_buttons_with_spaces_and_checkboxes_that_share_a_name(self):
+        for flags in (49152, 0):
+            form = self.radio_form(("not sure", "yes"), flags)
+            with self.subTest(flags=flags):
+                path = self.filled({"plan": "not sure"}, form)["path"]
+                with fitz.open(path) as doc:
+                    self.assertLess(min(doc[0].get_pixmap(clip=(50, 227, 65, 242)).samples), 100)
+                    self.assertEqual(min(doc[0].get_pixmap(clip=(50, 267, 65, 282)).samples), 255)
+                self.assertEqual(self.filled({"plan": "not sure"}, path)["props"]["filled"], 1)
+                self.assertIn("not sure, yes", self.fill({"plan": True}, form)["error"]["message"])
+
+    def test_fill_ticks_a_box_that_came_without_a_drawn_tick(self):
+        path = self.form()
+        with fitz.open(path) as doc:
+            box = next(w for w in doc[0].widgets() if w.field_name == "agree")
+            doc.xref_set_key(box.xref, "AP", "null")
+            doc.saveIncr()
+        self.assertTrue(self.ink(self.filled({"agree": True}, path)["path"], "agree"))
+
+    def test_fill_every_copy_of_a_repeated_field(self):
+        path = os.path.join(self.tmp, "twice.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            parent, kids = doc.get_new_xref(), [doc.get_new_xref(), doc.get_new_xref()]
+            for kid, y in zip(kids, (700, 600)):
+                doc.update_object(kid, f"<</Type/Annot/Subtype/Widget/Rect[50 {y} 300 {y + 20}]/F 4/Parent {parent} 0 R>>")
+            refs = " ".join(f"{kid} 0 R" for kid in kids)
+            doc.update_object(parent, f"<</FT/Tx/T(name)/DA(/Helv 12 Tf 0 g)/Kids[{refs}]>>")
+            doc.xref_set_key(page.xref, "Annots", f"[{refs}]")
+            doc.xref_set_key(doc.pdf_catalog(), "AcroForm", f"<</Fields[{parent} 0 R]/DA(/Helv 12 Tf 0 g)>>")
+            doc.save(path)
+        for text in ("Ali", "\u0633\u0627\u0631\u0645"):
+            with fitz.open(self.filled({"name": text}, path)["path"]) as doc:
+                self.assertEqual([w.field_value for w in doc[0].widgets()], [text, text])
+                for top in (122, 222):
+                    self.assertLess(min(doc[0].get_pixmap(clip=(52, top + 2, 298, top + 18)).samples), 128)
+
+    def test_inherited_choices_keep_label_value_and_index_together(self):
+        path = os.path.join(self.tmp, "parent.pdf")
+        for flags in (0, fitz.PDF_CH_FIELD_IS_COMBO, fitz.PDF_CH_FIELD_IS_COMBO | fitz.PDF_CH_FIELD_IS_EDIT):
+            with fitz.open() as doc:
+                page = doc.new_page()
+                parent, kid = doc.get_new_xref(), doc.get_new_xref()
+                doc.update_object(parent, f"<</FT/Ch/T(country)/Ff {flags}/V(PK)/I[0]/Opt[[(PK)(Pakistan)][(JP)(Japan)]]"
+                                          f"/DA(/Helv 12 Tf 0 g)/Kids[{kid} 0 R]>>")
+                doc.update_object(kid, f"<</Type/Annot/Subtype/Widget/Rect[50 600 300 640]/F 4/Parent {parent} 0 R>>")
+                doc.xref_set_key(page.xref, "Annots", f"[{kid} 0 R]")
+                doc.xref_set_key(doc.pdf_catalog(), "AcroForm", f"<</Fields[{parent} 0 R]>>")
+                doc.save(path)
+            cases = [("Japan", "JP", "[1]"), ("JP", "JP", "[1]"), ("", "null", "null")]
+            if flags & fitz.PDF_CH_FIELD_IS_EDIT:
+                cases.append(("Other", "Other", "null"))
+            for answer, stored, index in cases:
+                with self.subTest(flags=flags, answer=answer), fitz.open(self.filled({"country": answer}, path)["path"]) as doc:
+                    page = doc[0]
+                    widget = next(page.widgets())
+                    owner = int(doc.xref_get_key(widget.xref, "Parent")[1].split()[0])
+                    self.assertEqual(doc.xref_get_key(owner, "V")[1], stored)
+                    self.assertEqual(doc.xref_get_key(owner, "I")[1], index)
+                    self.assertEqual(doc.xref_get_key(widget.xref, "Opt")[0], "null")
+                    if stored == "JP":
+                        self.assertIn("Japan", page.get_text())
+
+    def test_conflicting_boolean_and_numeric_answers(self):
+        for data in ('{"agree": 1, "agree": true}', '{"code": false, "code": 0}', '{"size": [true], "size": [1]}'):
+            with self.subTest(data=data):
+                self.assertIn("more than one answer", self.fill(data)["error"]["message"])
+
+    def test_fill_lists_with_labels_and_several_choices(self):
+        path = os.path.join(self.tmp, "labels.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            for key, kind in (("country", fitz.PDF_WIDGET_TYPE_COMBOBOX), ("size", fitz.PDF_WIDGET_TYPE_LISTBOX)):
+                field = fitz.Widget()
+                field.field_type, field.field_name, field.rect = kind, key, fitz.Rect(self.BOXES[key])
+                field.choice_values = [("PK", "Pakistan"), ("JP", "Japan"), ("PE", "Peru")]
+                field.text_fontsize, field.field_value = 11, "PK"
+                field.field_flags = fitz.PDF_CH_FIELD_IS_MULTI_SELECT if key == "size" else 0
+                page.add_widget(field)
+            doc.save(path)
+        for country in ("Japan", "JP"):
+            out = self.filled({"country": country, "size": ["Peru", "Pakistan"]}, path)["path"]
+            self.assertEqual(self.seen(out, "country"), "Japan")
+            with fitz.open(out) as doc:
+                combo, several = doc[0].widgets()
+                self.assertEqual(doc.xref_get_key(combo.xref, "V")[1], "JP")
+                self.assertEqual(doc.xref_get_key(several.xref, "V")[1].replace(" ", ""), "[(PK)(PE)]")
+                self.assertEqual(doc.xref_get_key(several.xref, "I")[1], "[0 2]")
+                self.assertEqual([tuple(c) for c in several.choice_values], [("PK", "Pakistan"), ("JP", "Japan"), ("PE", "Peru")])
+        self.assertIn("one choice", self.fill({"country": ["PK", "JP"]}, path)["error"]["message"])
+
+    def test_fill_refuses_hybrid_forms_without_discarding_other_answers(self):
+        path = self.form()
+        with fitz.open(path) as doc:
+            xml = doc.get_new_xref()
+            doc.update_object(xml, "<<>>")
+            doc.update_stream(xml, b"<data><other>not an AcroForm field</other></data>")
+            doc.xref_set_key(doc.pdf_catalog(), "AcroForm/XFA", f"[(datasets) {xml} 0 R]")
+            doc.saveIncr()
+        self.assertIn("XFA", self.fill({"name": "Ali"}, path)["error"]["message"])
+        with fitz.open(path) as doc:
+            self.assertIn(b"not an AcroForm field", doc.xref_stream(xml))
+
+    def test_fill_checks_every_copy_before_updating(self):
+        for key, value, reason in (("Ff", "1", "read-only"), ("MaxLen", "2", "characters")):
+            with self.subTest(key=key):
+                path = self.form(f"{key}.pdf")
+                with fitz.open(path) as doc:
+                    fields = list(doc[0].widgets())
+                    doc.xref_set_key(fields[1].xref, "T", "(name)")
+                    doc.xref_set_key(fields[1].xref, key, value)
+                    doc.saveIncr()
+                self.assertIn(reason, self.fill({"name": "Jane"}, path)["error"]["message"])
+
+    def test_fill_checks_the_field_tree_and_document_permissions(self):
+        for location in ("parent", "hidden", "document", "empty"):
+            with self.subTest(location=location):
+                path = self.form(location + ".pdf")
+                with fitz.open(path) as doc:
+                    catalog = doc.pdf_catalog()
+                    field, widget, signature = (doc.get_new_xref() for _ in range(3))
+                    doc.update_object(signature, "<</Type/Sig/Contents<00>/ByteRange[0 1 2 3]>>")
+                    doc.update_object(widget, f"<</Type/Annot/Subtype/Widget/Parent {field} 0 R/Rect[30 30 80 80]>>")
+                    doc.update_object(field, "<</FT/Sig/T(approval)>>")
+                    if location == "document":
+                        doc.xref_set_key(catalog, "Perms", f"<</DocMDP {signature} 0 R>>")
+                    else:
+                        fields = doc.xref_get_key(catalog, "AcroForm/Fields")[1]
+                        doc.xref_set_key(catalog, "AcroForm/Fields", fields[:-1] + f" {field} 0 R]")
+                        if location != "empty":
+                            doc.xref_set_key(field, "V", f"{signature} 0 R")
+                        if location == "parent":
+                            doc.xref_set_key(field, "Kids", f"[{widget} 0 R]")
+                            page = doc[0].xref
+                            refs = doc.xref_get_key(page, "Annots")[1]
+                            doc.xref_set_key(page, "Annots", refs[:-1] + f" {widget} 0 R]")
+                    doc.saveIncr()
+                if location == "empty":
+                    self.assertEqual(self.stored(self.filled({"name": "Jane"}, path)["path"])["name"], "Jane")
+                else:
+                    self.assertIn("signed", self.fill({"name": "Jane"}, path)["error"]["message"])
+
+    def test_fill_skips_missing_values_and_rejects_conflicting_answers(self):
+        form = {"textfield": [{"name": "name", "value": "Jane"}, {"name": "auto"}]}
+        result = self.filled({"forms": [form]})
+        self.assertEqual(result["props"]["filled"], 1)
+        self.assertEqual(self.stored(result["path"])["name"], "Jane")
+        form["textfield"].append({"name": "name", "value": "John"})
+        self.assertIn("more than one", self.fill({"forms": [form]})["error"]["message"])
+        self.assertIn("more than one", self.fill('{"name":"Jane","name":"John"}')["error"]["message"])
+
+    def test_fill_shrinks_long_latin_answers_without_changing_the_field_style(self):
+        text = "Long but readable name with forty letters here"
+        out = self.filled({"name": text})["path"]
+        self.assertEqual(self.seen(out, "name"), text)
+        with fitz.open(out) as doc:
+            self.assertEqual(next(doc[0].widgets()).text_fontsize, 12)
+        self.assertIn("fit", self.fill({"name": "W" * 200})["error"]["message"])
+
+    def one_field(self, box, turn=0, page_turn=0, value="", **options):
+        """A form with one text field, whose text can be turned the way it is on a landscape page."""
+        path = os.path.join(tempfile.mkdtemp(dir=self.tmp), "one.pdf")
+        with fitz.open() as doc:
+            field = fitz.Widget()
+            field.field_type, field.field_name, field.field_value = fitz.PDF_WIDGET_TYPE_TEXT, "name", value
+            field.rect, field.text_fontsize = fitz.Rect(box), 12
+            for option, setting in options.items():
+                setattr(field, option, setting)
+            page = doc.new_page()
+            page.add_widget(field)
+            doc.xref_set_key(next(page.widgets()).xref, "MK", f"<</R {turn}>>")
+            page.set_rotation(page_turn)
+            doc.save(path)
+        return path
+
+    def picture(self, path, box, turn=0):
+        """The inside of a box, turned back so that its text runs from left to right."""
+        with fitz.open(path) as doc:
+            doc[0].set_rotation(0)
+            pix = doc[0].get_pixmap(dpi=144, clip=fitz.Rect(box), colorspace=fitz.csGRAY)
+        return Image.frombytes("L", (pix.width, pix.height), pix.samples).rotate(-turn, expand=True)
+
+    def test_fill_keeps_every_letter_inside_narrow_single_line_fields(self):
+        box = (50, 50, 130, 72)
+        for size in (12, 0):
+            form = self.one_field(box, text_fontsize=size)
+            for value in ("café" * 8, "Łódź" * 4, "محمد" * 5):
+                with self.subTest(value=value, size=size):
+                    path = self.filled({"name": value}, form)["path"]
+                    with fitz.open(path) as doc:
+                        page = doc[0]
+                        field = next(page.widgets())
+                        self.assertEqual((field.field_value, field.text_fontsize), (value, size))
+                        # Arabic text may be shaped and reordered in the appearance.
+                        self.assertEqual(len(page.get_text(clip=field.rect).strip()), len(value))
+            for value in ("café" * 30, "محمد" * 30):
+                with self.subTest(value=value, size=size):
+                    self.assertIn("cannot fit", self.fill({"name": value}, form)["error"]["message"])
+
+    def test_fill_checks_the_inner_clip_for_fallback_fonts(self):
+        value = "Łódź" * 4
+        for size in (12, 0):
+            with self.subTest(size=size):
+                small = self.one_field((50, 50, 90, 80), text_fontsize=size)
+                self.assertIn("cannot fit", self.fill({"name": value}, small)["error"]["message"])
+                larger = self.one_field((50, 50, 91, 80), text_fontsize=size)
+                path = self.filled({"name": value}, larger)["path"]
+                with fitz.open(path) as doc:
+                    page = doc[0]
+                    field = next(page.widgets())
+                    self.assertEqual(page.get_text(clip=field.rect).strip(), value)
+                    self.assertEqual(field.text_fontsize, size)
+
+    def test_fill_draws_the_same_text_in_sideways_fields(self):
+        upright, sideways = (50, 100, 250, 122), (50, 100, 72, 300)
+        for text in ("\u0633\u0627\u0631\u0645 \u062e\u0627\u0646", "\u673a\u5bc6", "\u0141ukasz", "Mohammad Sarim Khan"):
+            expected = self.picture(self.filled({"name": text}, self.one_field(upright))["path"], upright)
+            rows = expected.point(lambda v: 255 * (v < 128)).getbbox()
+            self.assertIsNotNone(rows)
+            for turn, page_turn in ((90, 0), (270, 0), (180, 0), (90, 90), (0, 90)):
+                with self.subTest(text=text, turn=turn, page_turn=page_turn):
+                    box = sideways if turn % 180 else upright
+                    out = self.filled({"name": text}, self.one_field(box, turn, page_turn))["path"]
+                    drawn = self.picture(out, box, turn).point(lambda v: 255 * (v < 128)).getbbox()
+                    self.assertIsNotNone(drawn, "nothing shows on the page")
+                    for a, b in zip(drawn, rows):
+                        self.assertLessEqual(abs(a - b), 3)
+
+    def test_fill_marks_the_choice_in_a_sideways_list(self):
+        pictures = []
+        for turn, box in ((0, (50, 100, 150, 140)), (90, (50, 100, 90, 200))):
+            form = self.one_field(box, turn, field_type=fitz.PDF_WIDGET_TYPE_LISTBOX, choice_values=["S", "M", "L", "XL", "XXL"])
+            pictures.append(self.picture(self.filled({"name": "XXL"}, form)["path"], box, turn))
+        for picture in pictures:        # the choice is marked in blue, which is a light grey here
+            marked = picture.crop((120, 0, 190, picture.height)).point(lambda v: 255 * (128 < v < 230)).getbbox()
+            self.assertIsNotNone(marked)
+            self.assertGreater(marked[2] - marked[0], 60)
+        self.assertLess(sum(a != b for a, b in zip(*(p.tobytes() for p in pictures))) / len(pictures[0].tobytes()), 0.05)
+
+    def test_fill_shows_long_answers_whole_in_a_field_with_several_lines(self):
+        for size in (12, 0):
+            for turn, box in ((0, (50, 100, 250, 160)), (90, (50, 100, 110, 300))):
+                form = self.one_field(box, turn, field_flags=fitz.PDF_TX_FIELD_IS_MULTILINE, text_fontsize=size)
+                for text in (" ".join(f"word{n}" for n in range(45)), "one\ntwo\nthree\nfour\nfive\nsix", "W" * 25,
+                             "\u0645\u062d\u0645\u062f \u0635\u0627\u0631\u0645 " * 15, "\u673a\u5bc6" * 12, "\u0141\u00f3d\u017a " * 40):
+                    with self.subTest(size=size, turn=turn, text=text[:8]):
+                        out = self.filled({"name": text}, form)["path"]
+                        with fitz.open(out) as doc:
+                            field = next(doc[0].widgets())
+                            self.assertEqual((field.field_value, field.text_fontsize), (text, size))
+                        image = self.picture(out, box, turn).point(lambda v: 255 * (v < 200))
+                        left, top, right, bottom = image.getbbox()
+                        # text that reaches the edge of the drawing area, 1 point inside the box, has been cut
+                        self.assertGreater(min(left, top), 2)
+                        self.assertLess(right, image.width - 2)
+                        self.assertLess(bottom, image.height - 2)
+
+    def test_fill_refuses_answers_that_cannot_be_shown_whole(self):
+        several = self.one_field((50, 100, 250, 160), field_flags=fitz.PDF_TX_FIELD_IS_MULTILINE)
+        for form, text in ((several, "word " * 900), (several, "W" * 200), (several, "\u0645\u062d\u0645\u062f " * 900),
+                           (several, "\u673a\u5bc6" * 60), (several, "a\n" * 60), (self.one_field((50, 100, 250, 120)), "\u673a\u5bc6" * 60)):
+            with self.subTest(text=text[:8]):
+                self.assertIn("cannot fit", self.fill({"name": text}, form)["error"]["message"])
+
+    def test_fill_keeps_an_answer_with_room_at_its_own_size(self):
+        box = (50, 100, 250, 160)
+        out = self.filled({"name": "one\ntwo\nthree"}, self.one_field(box, field_flags=fitz.PDF_TX_FIELD_IS_MULTILINE))["path"]
+        with fitz.open(out) as doc:
+            look = int(doc.xref_get_key(next(doc[0].widgets()).xref, "AP/N")[1].split()[0])
+            self.assertIn(b" 12 Tf", doc.xref_stream(look))
+
+    def test_fill_never_writes_a_password_into_the_file(self):
+        box, secret = (50, 100, 250, 120), 1 << 13
+        message = self.fill({"name": "hunter2"}, self.one_field(box, field_flags=secret))["error"]["message"]
+        self.assertIn("password", message)
+        self.assertNotIn("hunter2", message)
+        # an exported form carries its empty password field along
+        self.assertEqual(self.filled({"name": ""}, self.one_field(box, field_flags=secret))["props"]["filled"], 0)
+
+    def totals_form(self, formulas, flags=0, stream=False):
+        path = os.path.join(tempfile.mkdtemp(dir=self.tmp), "totals.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            for n, (name, value) in enumerate({"price.a": "60", "price.b": "40", "note": "", **dict.fromkeys(formulas, "100")}.items()):
+                field = fitz.Widget()
+                field.field_type, field.field_name, field.field_value = fitz.PDF_WIDGET_TYPE_TEXT, name, value
+                field.rect, field.script_calc = fitz.Rect(50, 50 + 30 * n, 250, 70 + 30 * n), formulas.get(name)
+                field.field_flags = flags if name in formulas else 0
+                page.add_widget(field)
+                if stream and name in formulas:
+                    xref = doc.get_new_xref()
+                    doc.update_object(xref, "<<>>")
+                    doc.update_stream(xref, formulas[name].encode(), new=True)
+                    doc.xref_set_key(list(page.widgets())[-1].xref, "AA/C", f"<</S/JavaScript/JS {xref} 0 R>>")
+            doc.save(path)
+        return path
+
+    SUM = 'AFSimple_Calculate("SUM", new Array ("price.a", "price.b"));'
+
+    def test_fill_does_not_leave_a_total_out_of_date(self):
+        for formula in (self.SUM, 'AFSimple_Calculate("SUM", "price.a, price.b");', 'AFSimple_Calculate("SUM", ["price"]);',
+                        '/** BVCALC **/event.value=AFMakeNumber(getField("price.a").value)-AFMakeNumber(getField("price.b").value)',
+                        "addEverything();", 'event.value = this.getField("price." + "b").value;', "var f = this.getField; event.value = f('price.b').value;"):
+            for stream in (False, True):
+                with self.subTest(formula=formula, stream=stream):
+                    form = self.totals_form({"total": formula}, stream=stream)
+                    for answers in ({"price.b": 500}, {"price.b": 500, "total": "100"}):
+                        self.assertIn("'total'", self.fill(answers, form)["error"]["message"])
+                    stored = self.stored(self.filled({"price.b": 500, "total": 560}, form)["path"])
+                    self.assertEqual((stored["price.b"], stored["total"]), ("500", "560"))
+
+    def test_fill_leaves_totals_that_the_answers_do_not_touch(self):
+        form = self.totals_form({"total": self.SUM, "other": 'event.value = this.getField("price.a").value * 2;'})
+        self.assertEqual(self.stored(self.filled({"note": "hello"}, form)["path"])["total"], "100")
+        self.assertEqual(self.filled({"price.b": 40, "total": 100}, form)["props"]["filled"], 2)     # nothing changes
+        self.assertEqual(self.stored(self.filled({"price.b": 5, "total": 65}, form)["path"])["other"], "100")
+
+    def test_fill_follows_totals_of_totals(self):
+        form = self.totals_form({"grand": 'AFSimple_Calculate("SUM", new Array ("total"));', "total": self.SUM})
+        message = self.fill({"price.b": 500, "total": 560}, form)["error"]["message"]
+        self.assertIn("'grand'", message)
+        self.assertNotIn("'total'", message)
+        self.assertIn("'grand', 'total'", self.fill({"price.b": 500}, form)["error"]["message"])
+
+    def test_fill_accepts_a_read_only_total_but_no_other_read_only_field(self):
+        form = self.totals_form({"total": self.SUM}, flags=fitz.PDF_FIELD_IS_READ_ONLY)
+        out = self.filled({"price.b": 500, "total": 560}, form)["path"]
+        self.assertEqual(self.stored(out)["total"], "560")
+        with fitz.open(out) as doc:
+            total = [w for w in doc[0].widgets() if w.field_name == "total"][0]
+            self.assertEqual(total.field_flags & fitz.PDF_FIELD_IS_READ_ONLY, fitz.PDF_FIELD_IS_READ_ONLY)
+            self.assertIn("AFSimple_Calculate", total.script_calc)
+
+    def test_fill_can_leave_totals_and_says_which(self):
+        out = self.filled({"price.b": 500}, self.totals_form({"total": self.SUM}), {"totals": "leave"})
+        self.assertEqual(out["props"]["totals_not_updated"], ["total"])
+        self.assertEqual(self.stored(out["path"])["total"], "100")
+        self.assertNotIn("totals_not_updated", self.filled({"name": "x"})["props"])
+
+    def test_fill_accepts_an_edited_read_form_result(self):
+        fields = {"forms": [{
+            "textfield": [{"name": "name", "value": "Ali", "locked": False}, {"name": "locked", "value": "fixed", "locked": True}],
+            "checkbox": [{"name": "agree", "value": True}], "listbox": [{"name": "size", "values": ["L"]}]}]}
+        stored = self.stored(self.filled(fields)["path"])
+        self.assertEqual((stored["name"], stored["size"], stored["locked"]), ("Ali", "L", "fixed"))
+
+    def test_fill_says_what_is_wrong_instead_of_guessing(self):
+        for data, words in (({"nmae": "x"}, ("nmae", "name")), ({"country": "Mars"}, ("Mars", "Pakistan, Japan, Peru")),
+                            ({"size": "XS"}, ("XS", "S, M")), ({"locked": "new"}, ("locked", "read-only")),
+                            ({"code": "ABCDE"}, ("code", "4")), ({"agree": "maybe"}, ("agree", "true or false")),
+                            ({"name": ["a"]}, ("name", "text")), ({}, ("no values",)), ("[1]", ("field names",)),
+                            ("{", ("JSON",))):
+            with self.subTest(data=data):
+                message = self.fill(data)["error"]["message"]
+                for word in words:
+                    self.assertIn(word, message)
+        self.assertIn("no form fields", self.fill({"name": "x"}, form=PDF)["error"]["message"])
+
+    def test_fill_does_not_break_a_signed_pdf(self):
+        path = self.form("signed.pdf")
+        with fitz.open(path) as doc:
+            xref = doc.get_new_xref()
+            doc.update_object(xref, "<</Type/Annot/Subtype/Widget/FT/Sig/T(sign)/F 4/Rect[50 50 90 90]"
+                                    "/V<</Type/Sig/Filter/Adobe.PPKLite/SubFilter/adbe.pkcs7.detached/Contents<00>/ByteRange[0 1 2 3]>>>>")
+            kind, annots = doc.xref_get_key(doc[0].xref, "Annots")
+            doc.xref_set_key(doc[0].xref, "Annots", annots[:-1] + f" {xref} 0 R]")
+            doc.saveIncr()
+        self.assertIn("signed", self.fill({"name": "x"}, form=path)["error"]["message"])
 
 
 if __name__ == "__main__":

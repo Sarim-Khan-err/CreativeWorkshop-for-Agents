@@ -22,10 +22,11 @@ fusable: false
 bindings:
   - image.layers.to-psd@1
   - document.pdf.redact@1
+  - document.pdf.fill-form@1
   - document.pdf.compress@1
   - vector.convert.to-svg@1
 
-version: 0.2.3
+version: 0.3.0
 status: experimental
 license: Apache-2.0
 maintainers: []

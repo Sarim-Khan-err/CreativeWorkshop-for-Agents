@@ -69,7 +69,7 @@ TOOLS = [
          ["target", "files"]),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
     {"name": "inspect", "title": "Inspect a file",
-     "description": "A file's properties (size, format and so on) without opening it.",
+     "description": "Read properties of an image, SVG, audio recording, video or PDF without changing the file.",
      "inputSchema": _obj({"file": {"type": "string", "description": "Path of the file."}}, ["file"]),
      "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
 ]
@@ -190,7 +190,8 @@ class MCP:
                "deterministic": b["deterministic"]}
         if recipe:
             out["made_of"] = recipe["steps"]
-        defaults = {n: f"my-{n}.{self.registry.media_type(p['type'])['extensions'][0]}" for n, p in b["inputs"].items()
+        extension = lambda kind: (self.registry.media_type(kind) or {}).get("extensions") or ["bin"]
+        defaults = {n: f"my-{n}.{extension(p['type'])[0]}" for n, p in b["inputs"].items()
                     if not p.get("primary") and not p.get("optional")}
         defaults.update({n: r["default"] for n, r in b["settings"].items() if "default" in r})
         out["in_a_chain"] = f"- {b['id'].split('.', 1)[1]}" + (f": {json.dumps(defaults)}" if defaults else "")
@@ -239,12 +240,18 @@ class MCP:
         kind = self.registry.type_for_file(path)
         home = (self.registry.media_type(kind) or {}).get("home")
         block = self.registry.block(f"{home}.analyze.properties") if home else None
+        if block is None and (kind in ("Audio", "Video") or path.lower().endswith(".pdf")):
+            block = self.registry.block("media.metadata.read")
         if block is None:
             raise ToolError("inspect.unsupported", f"no way to inspect {kind or 'this file type'} yet",
                             "add a provider with an <domain>.analyze.properties binding")
         result = self.pipeline.run(block["id"], [path], None, None, {})[0]
         with open(result["output"]["path"], encoding="utf-8") as f:
-            return {"file": path, "type": kind, "properties": json.load(f)}
+            props = json.load(f)
+        if block["id"] == "media.metadata.read":
+            kind = str(props.pop("kind", kind)).capitalize()
+            props.pop("tags", None)
+        return {"file": path, "type": kind, "properties": props}
 
     # ------------------------------------------------------------ helpers
 
@@ -350,7 +357,8 @@ def _rpc_error(ident, code, message):
     return {"jsonrpc": "2.0", "id": ident, "error": {"code": code, "message": message}}
 
 
-_TYPES = {"string": str, "boolean": bool, "object": dict, "array": list}
+_TYPES = {"string": str, "integer": int, "number": (int, float),
+          "boolean": bool, "object": dict, "array": list}
 
 
 def _check(args, schema):
@@ -364,8 +372,8 @@ def _check(args, schema):
             raise ToolError("argument.unknown", f"there is no argument called {name}", "available: " + ", ".join(props))
         rule = props[name]
         kind = rule.get("type")
-        ok = (isinstance(value, int) and not isinstance(value, bool)) if kind == "integer" else isinstance(value, _TYPES[kind])
-        if kind == "integer" and ok and not rule.get("minimum", value) <= value <= rule.get("maximum", value):
+        ok = isinstance(value, _TYPES[kind]) and not (isinstance(value, bool) and kind != "boolean")
+        if kind in ("integer", "number") and ok and not rule.get("minimum", value) <= value <= rule.get("maximum", value):
             ok = False
         if kind == "array" and ok:
             ok = len(value) >= rule.get("minItems", 0) and all(isinstance(v, str) for v in value)
@@ -375,14 +383,15 @@ def _check(args, schema):
 
 def _describe(rule):
     kind = rule["type"]
-    return {"array": "a non-empty list of strings", "object": "an object", "integer": "an integer"
-            + (f" from {rule['minimum']} to {rule['maximum']}" if "minimum" in rule else ""),
+    return {"array": "a non-empty list of strings", "object": "an object",
+            "integer": "an integer" + (f" from {rule['minimum']} to {rule['maximum']}" if "minimum" in rule else ""),
+            "number": "a number" + (f" from {rule['minimum']} to {rule['maximum']}" if "minimum" in rule else ""),
             "boolean": "true or false", "string": "a string"}[kind]
 
 
 def _example(rule):
     return {"array": '["photo.png"]', "object": "{}", "integer": str(rule.get("default", 1)),
-            "boolean": "true", "string": '"image.filter.blur"'}[rule["type"]]
+            "number": str(rule.get("default", 1.0)), "boolean": "true", "string": '"image.filter.blur"'}[rule["type"]]
 
 
 def create(config, deps):

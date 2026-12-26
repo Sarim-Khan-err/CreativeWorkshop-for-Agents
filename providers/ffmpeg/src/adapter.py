@@ -20,6 +20,7 @@ import imageio_ffmpeg
 from fontTools.ttLib import TTFont
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+import areas as hiding  # noqa: E402
 import camera  # noqa: E402
 
 PROVIDER = "ffmpeg"
@@ -98,11 +99,13 @@ def _channel_layout(label):
     return 0, None
 
 
-def _probe(path):
+def _probe(path, *, exclude_cover_art=False):
     """Extract duration, resolution, sample rate, and stream presence via `ffmpeg -i`."""
     proc = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
     text = proc.stderr or ""
+    if exclude_cover_art:
+        text = "\n".join(line for line in text.splitlines() if "(attached pic)" not in line)
     info = {"duration": 0.0, "width": 0, "height": 0, "sample_rate": 44100, "has_video": False, "has_audio": False,
             "fps": 0.0, "tick_rate": 0.0, "video_codec": None, "pixels": None, "audio_codec": None, "channels": 0, "hdr": False,
             "alpha": False}
@@ -608,6 +611,122 @@ def video_effects_fade(inp, s, out_dir):
     return {"video": _video_out(out, "mp4")}
 
 
+def _run_with_pictures(args, pictures, out_dir, coverage, offset, ticks):
+    """Stream masks until the encoder finishes. Propagate failures while building a mask."""
+    with tempfile.TemporaryFile(dir=out_dir) as log:
+        proc = subprocess.Popen([FFMPEG, "-loglevel", "error", "-y", "-nostdin"] + _even_frame(args), stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=log)
+        try:
+            for picture in pictures:
+                try:
+                    proc.stdin.write(picture)
+                except BrokenPipeError:   # FFmpeg stopped consuming masks. Check its exit status below.
+                    break
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            finally:
+                code = proc.wait()
+        if code != 0:
+            log.seek(max(0, log.tell() - 8192))
+            tail = "\n".join(log.read().decode("utf-8", "replace").strip().splitlines()[-8:])
+            raise RuntimeError(f"ffmpeg failed (exit {code}): {tail}")
+        log.seek(0)
+        # alphamerge selects the most recent mask at each picture timestamp.
+        # Only nonempty masks reach this log. An audio tail can outlast the pictures.
+        from bisect import bisect_left
+        shown = []
+        for line in log:
+            match = re.match(rb"frame:\s*\d+\s+pts:\s*(-?\d+)", line)
+            if match:
+                shown.append((int(match[1]) - offset) // ticks)
+        if not all(any(bisect_left(shown, start) < bisect_left(shown, end) for start, end in runs)
+                   for runs in coverage):
+            raise Stop("video.nothing-to-hide", "at least one area was never visible on a video frame",
+                       "check the times against the pictures, especially if the sound keeps playing longer")
+
+
+def _area_tracks(path):
+    """Each row is time, x, y, width, height. Partially visible boxes may extend over an edge."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        areas = data["faces"] + data.get("brief", []) if "faces" in data else data["areas"]
+        tracks = []
+        for area in areas:
+            track = []
+            for box in area["boxes"]:
+                if not isinstance(box, list) or len(box) != 5 or not all(type(v) in (int, float) and math.isfinite(v) for v in box):
+                    raise ValueError("a box needs five finite numbers")
+                t, x, y, w, h = box
+                if t < 0 or w <= 0 or h <= 0:
+                    raise ValueError("invalid time or size")
+                track.append(tuple(box))
+            if track:
+                tracks.append(sorted(track))
+        if tracks and len(tracks) != len(areas):
+            raise ValueError("an area is missing all its boxes")
+        return tracks
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        raise Stop("video.no-areas-given", "hiding areas needs a non-negative time and a positive size for each box",
+                   "give it the result of video.analyze.track-faces as areas, or a file such as "
+                   '{"areas": [{"boxes": [[time, x, y, width, height]]}]} with seconds and fractions of the picture') from None
+
+
+def video_effects_hide_areas(inp, s, out_dir, areas):
+    tracks = _area_tracks(areas)
+    if not tracks:
+        raise Stop("video.nothing-to-hide", "no area was found, so nothing in this video would be hidden",
+                   "check the video: if there is something to hide, look again with a lower confidence or give the areas yourself")
+    info = _probe(inp)
+    width, height = info["width"], info["height"]
+    if not info["has_video"] or not width or not height:
+        raise Stop("video.no-pictures", "no video frames were found", "give a file that has a video track")
+    duration = info["duration"]
+    for track in tracks:
+        if not any((not duration or t < duration) and x < 1 and y < 1 and x + w > 0 and y + h > 0
+                   for t, x, y, w, h in track):
+            raise Stop("video.nothing-to-hide", "an area never appears inside this video",
+                       "check the times in seconds and the box coordinates as fractions of the picture")
+    grow, style = float(s.get("grow", 0.3)), s.get("style", "blur")
+    # Averaging into a few large cells throws the detail away for good; a light blur could be undone.
+    # The largest area sets the cell size, so smaller ones keep even less.
+    largest = max(max(box[3] * width, box[4] * height) for track in tracks for box in track) * (1 + 2 * grow)
+    cell = max(largest / 6, max(width, height) / 40)
+    cells = f"scale={max(1, round(width / cell))}:{max(1, round(height / cell))}:flags=area"
+    hidden = {"blur": f"{cells},scale={width}:{height}:flags=bilinear",
+              "pixelate": f"{cells},scale={width}:{height}:flags=neighbor",
+              "cover": "drawbox=c=black:t=fill"}[style]
+    rate, shrink = 30, min(1.0, 320 / max(width, height))
+    size = (max(2, round(width * shrink)), max(2, round(height * shrink)))
+    # Only count a mask where it meets an actual picture. Audio can outlast the last picture.
+    offset = round((_first_picture(inp) - 0.004) * 90000)
+    graph = (f"[0:V:0]{_sdr(info)}split[seen][copy];[copy]{hidden}[hidden];"
+             f"[1:v]settb=1/90000,setpts=PTS+({offset}),scale={width}:{height}:flags=bilinear[mask];"
+             "[hidden][mask]alphamerge=shortest=1,split[patch][check];"
+             "[check]alphaextract,settb=1/90000,bbox=min_val=1,metadata=mode=select:key=lavfi.bbox.w,"
+             r"metadata=mode=print:key=lavfi.bbox.w:file='pipe\:2',nullsink;"
+             "[seen][patch]overlay=shortest=1[v]")
+    out = os.path.join(out_dir, "video.mp4")
+    # An encoder can finish before we discover no mask reached a frame.
+    # Only publish the result after the visibility check succeeds.
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        staged = os.path.join(work, "masked.mp4")
+        args = ["-i", inp, "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{size[0]}x{size[1]}", "-r", str(rate),
+                "-i", "pipe:0", "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"]
+        coverage = [[] for _ in tracks]
+        masks = hiding.masks(tracks, size, rate, grow, float(s.get("linger", 0.3)), s.get("shape", "box") == "oval",
+                             frame_duration=1 / (info["fps"] or rate), coverage=coverage)
+        _run_with_pictures(args + _video_encode_args(crf=19) + [staged], masks, work, coverage, offset, 90000 // rate)
+        os.replace(staged, out)
+    return {"video": _video_out(out, "mp4")}
+
+
 def video_encode_change_fps(inp, s, out_dir):
     fps = float(s.get("fps", 24))
     out = os.path.join(out_dir, "video.mp4")
@@ -828,6 +947,13 @@ def _blur_fill(tw, th):
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
 
 
+def _first_picture(inp):
+    """When the first picture is shown, on the file's own clock, which need not start at zero."""
+    first = re.search(r"pts_time:(-?[\d.]+)", _run(["-i", inp, "-map", "0:V:0", "-vf", "showinfo", "-frames:v", "1",
+                                                    "-f", "null", "-"]))
+    return float(first.group(1)) if first else 0.0
+
+
 def _follow(inp, faces, sdr, tw, th, out, out_dir):
     """Crop around the faces shot by shot; shots that cannot be framed show the whole picture over blur."""
     try:
@@ -857,9 +983,7 @@ def _follow(inp, faces, sdr, tw, th, out, out_dir):
         return
 
     # one line per straight camera move; times are shifted to the clock of a file that does not start at zero
-    first = re.search(r"pts_time:(-?[\d.]+)", _run(["-i", inp, "-map", "0:V:0", "-vf", "showinfo", "-frames:v", "1",
-                                                    "-f", "null", "-"]))
-    zero = (float(first.group(1)) if first else 0.0) - 0.004
+    zero = _first_picture(inp) - 0.004
     axis, lines = "x" if sideways else "y", []
     for path in filter(None, paths):
         for (t0, a), (t1, b) in zip(path, path[1:]):
@@ -1703,7 +1827,7 @@ def audio_mix_tracks(inp, s, out_dir):
     return {"audio": _audio_out(out, "wav")}
 
 
-def audio_mix_duck(inp, s, out_dir, music):
+def audio_mix_duck(inp, s, out_dir, music, *, original_volume=1.0):
     voice_info, music_info = _probe(inp), _probe(music)
     if not voice_info["has_audio"] or not music_info["has_audio"]:
         raise Stop("audio.no-sound", "both tracks need sound", "choose a voice and music file with audio")
@@ -1729,13 +1853,79 @@ def audio_mix_duck(inp, s, out_dir, music):
     # measured: from this key level the music is fully back after about 3.6 times the release
     release = float(s.get("fade_back", 1.0)) * 280
     ends = "first" if s.get("length", "longest") == "voice" else "longest"
-    graph = (f"[0:a:0]{even_out(voice_info)},asplit[voice][words];[words]{key}[key];"
-             f"[1:a:0]{even_out(music_info)},volume={float(s.get('music_volume', 1.0)):.4f}[bed];"
+    # Match the compressor's input blocks so its last music samples cannot be dropped at EOF.
+    block = "asetnsamples=n=1024:p=0"
+    # Adjust the original independently of the signal that triggers ducking.
+    voice = "[voice]" if original_volume == 1 else f"[dry];[dry]volume={original_volume:.5f}[voice]"
+    graph = (f"[0:a:0]{even_out(voice_info)},asplit[words]{voice};[words]{key},{block}[key];"
+             f"[1:a:0]{even_out(music_info)},volume={float(s.get('music_volume', 1.0)):.4f},{block}[bed];"
              f"[bed][key]sidechaincompress=threshold=0.001:ratio=20:attack=20:release={release:.1f}:mix={1 - keep:.5f}[under];"
              f"[voice][under]amix=inputs=2:duration={ends}:normalize=0,alimiter=limit=0.98:level=0:latency=1[aout]")
     out = os.path.join(out_dir, "ducked.wav")
     _run(["-i", inp, "-i", music, "-filter_complex", graph, "-map", "[aout]", "-c:a", "pcm_s16le", out])
     return {"audio": _audio_out(out, "wav")}
+
+
+def video_audio_mix_in(inp, s, out_dir, audio):
+    info = _probe(inp, exclude_cover_art=True)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "this file has no picture", "choose a video with a soundtrack")
+    if not info["has_audio"]:
+        raise Stop("video.no-sound", "this video has no original soundtrack to mix with",
+                   "use video.audio.replace to add sound to a silent video")
+    music_info = _probe(audio)
+    if not music_info["has_audio"]:
+        raise Stop("audio.no-sound", "the added audio file has no sound", "choose a valid audio track")
+    duration = info["duration"] or _measure(inp)
+    if duration <= 0:
+        raise Stop("video.unknown-length", "the video has no measurable duration", "choose a video with a valid timeline")
+
+    # Keep intermediate files private to this invocation; the picture decides the final length.
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        def step_dir(name):
+            path = os.path.join(work, name)
+            os.mkdir(path)
+            return path
+
+        # Cut or pad to the picture, even when the container reports a longer audio track.
+        # Let the picture set the end time without writing a second copy of it.
+        voice = os.path.join(work, "voice.wav")
+        # Bound silence even when a malformed track has no final video timestamp.
+        _run(["-i", os.path.abspath(inp), "-map", "0:V:0", "-map", "0:a:0", "-c:v", "copy",
+              "-af", f"aresample=async=1:first_pts=0,apad=whole_dur={duration + 1:.3f},asetnsamples=n=128", "-c:a", "pcm_s16le",
+              "-shortest", "-f", "tee", "[select=v:f=null]-|[select=a:f=wav]voice.wav"], cwd=work)
+        # Do not normalize minutes of unused music for a short clip.
+        music = audio_edit_trim(audio, {"start": 0, "end": _probe(voice)["duration"]},
+                                step_dir("music"))["audio"]["path"]
+        normalize = s.get("normalize", True)
+        if normalize:
+            level = {"target_lufs": -16, "true_peak_db": -1.5}
+            voice = audio_master_normalize(voice, level, step_dir("voice-level"))["audio"]["path"]
+            music = audio_master_normalize(music, level, step_dir("music-level"))["audio"]["path"]
+        original = float(s.get("original_volume", 1.0))
+        mix = audio_mix_duck(voice, {"music_volume": s.get("mix_volume", 0.35),
+                                    "reduction": s.get("reduction", 12) if original else 0,
+                                    "fade_back": s.get("fade_back", 1),
+                                    "length": "voice"}, step_dir("mix"), music, original_volume=original)["audio"]["path"]
+        filters = ["aresample=48000"]
+        if normalize:
+            # Measure the complete mix before setting a fixed gain, preserving the ducking curve.
+            measured = audio_analyze_loudness(mix, {}, step_dir("level"))["loudness"]["props"]
+            if measured["integrated_lufs"] is not None:
+                gain = float(s.get("target_lufs", -14)) - measured["integrated_lufs"]
+                filters += [f"volume={gain:.2f}dB", "alimiter=limit=0.84:level=0:latency=1"]
+
+        # Copy the picture into a compatible container. Keep the mix's speaker layout.
+        fmt = {"vp8": "webm", "vp9": "webm", "prores": "mov", "qtrle": "mov",
+               "h264": "mp4", "hevc": "mp4", "av1": "mp4", "mpeg4": "mp4"}.get(info["video_codec"], "mkv")
+        out = os.path.join(out_dir, f"video.{fmt}")
+        rate = "384k" if max(info["channels"], music_info["channels"]) > 2 else "192k"
+        sound = ["-c:a", "libvorbis", "-q:a", "6"] if fmt == "webm" else ["-c:a", "aac", "-b:a", rate]
+        # WebM and Matroska otherwise assign random track IDs on each run.
+        flags = ["-movflags", "+faststart"] if fmt in ("mp4", "mov") else ["-fflags", "+bitexact"]
+        _run(["-i", inp, "-i", mix, "-map", "0:V:0", "-map", "1:a:0", "-c:v", "copy",
+              "-af", ",".join(filters)] + sound + flags + [out])
+        return {"video": _video_out(out, fmt)}
 
 
 HANDLERS = {
@@ -1771,6 +1961,7 @@ HANDLERS = {
     "video.analyze.detect-scenes": ("video", video_analyze_detect_scenes),
     "video.analyze.social-ready": ("video", video_analyze_social_ready),
     "video.audio.extract": ("video", video_audio_extract),
+    "video.audio.mix-in": ("video", video_audio_mix_in),
     "video.audio.mute": ("video", video_audio_mute),
     "video.audio.replace": ("video", video_audio_replace),
     "video.color.adjust": ("video", video_color_adjust),
@@ -1779,6 +1970,7 @@ HANDLERS = {
     "video.composite.stack": ("video", video_composite_stack),
     "video.composite.text-overlay": ("video", video_composite_text_overlay),
     "video.effects.fade": ("video", video_effects_fade),
+    "video.effects.hide-areas": ("video", video_effects_hide_areas),
     "video.encode.change-frame-rate": ("video", video_encode_change_fps),
     "video.encode.compress": ("video", video_encode_compress),
     "video.format.convert": ("video", video_format_convert),
