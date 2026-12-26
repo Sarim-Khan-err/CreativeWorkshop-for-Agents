@@ -311,6 +311,27 @@ class SpeechTests(unittest.TestCase):
         whole = data[:size] + (length + size + 4).to_bytes(4, "little") + data[size + 4:]       # some programs count the header too
         self.assertEqual(self.decoded(self.keep("counted.wav", whole)), len(voice))
 
+    def test_ogg_cut_at_a_page_boundary_is_refused(self):
+        voice = np.tile(self.voice, 2)
+        for ext, codec in (("ogg", "libvorbis"), ("opus", "libopus")):
+            with self.subTest(codec=codec):
+                path = self.write(f"whole.{ext}", voice, "-c:a", codec)
+                with open(path, "rb") as f:
+                    data = f.read()
+                self.assertAlmostEqual(self.decoded(path), len(voice), delta=RATE // 10)
+                # Locate the final page by walking complete headers and lacing tables.
+                start = end = 0
+                while end < len(data):
+                    start = end
+                    self.assertEqual(data[start:start + 4], b"OggS")
+                    payload = start + 27 + data[start + 26]
+                    end = payload + sum(data[start + 27:payload])
+                self.assertEqual(end, len(data))
+                self.assertTrue(data[start + 5] & 4)
+                with self.assertRaises(adapter.Stop) as caught:
+                    self.decoded(self.keep(f"no-end.{ext}", data[:start]))
+                self.assertEqual(caught.exception.code, "audio.incomplete")
+
     def test_a_recording_that_does_not_say_how_long_it_is_is_cleaned(self):
         """Programs that write while they record cannot go back to fill in the length."""
         self.write("voice.wav", self.voice)

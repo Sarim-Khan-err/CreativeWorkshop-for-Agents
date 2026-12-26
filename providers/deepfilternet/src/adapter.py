@@ -140,12 +140,32 @@ def _check_whole(path):
             if int.from_bytes(file.read(12)[4:], "little") > size:
                 raise CUT_OFF
         elif start[:4] == b"OggS":
-            file.seek(max(0, size - 2 * 65307))             # no page is longer
-            end = file.read()
-            page = end.rfind(b"OggS\0")
-            lengths = end[page + 27:page + 27 + end[page + 26]] if len(end) > page + 26 else b""
-            if not lengths or page + 27 + len(lengths) + sum(lengths) > len(end) or lengths[-1] == 255:
+            file.seek(0)
+            _check_ogg_end(file, size)
+
+
+def _check_ogg_end(file, size):
+    """Walk page headers without decoding payloads. Every logical stream needs an end page."""
+    streams = {}
+    while file.tell() < size:
+        header = file.read(27)
+        if len(header) != 27 or header[:5] != b"OggS\0":
+            raise CUT_OFF
+        lengths = file.read(header[26])
+        end = file.tell() + sum(lengths)
+        if len(lengths) != header[26] or end > size:
+            raise CUT_OFF
+        serial = header[14:18]
+        unfinished = lengths[-1] == 255 if lengths else streams.get(serial, False)
+        if header[5] & 0x04:
+            if unfinished:
                 raise CUT_OFF
+            streams.pop(serial, None)
+        else:
+            streams[serial] = unfinished
+        file.seek(end)
+    if streams:
+        raise CUT_OFF
 
 
 def _channels(path):
