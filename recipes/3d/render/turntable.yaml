@@ -4,5 +4,5 @@ summary: Make a turntable video (MP4) of a 3D model turning once around in soft 
 input: Mesh
 output: Video
 steps:
-  - 3d.render.frames: { frames: 60, background: "#ffffff" }
-  - video.frames.assemble: { fps: 24 }
+  - 3d.render.frames@1: { frames: 60, background: "#ffffff" }
+  - video.frames.assemble@1: { fps: 24 }

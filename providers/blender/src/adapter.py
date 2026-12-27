@@ -33,13 +33,13 @@ class Stop(Exception):
 
 def render_still(path, settings, out_dir):
     background, size = _background(settings["background"]), _size(settings)
-    scene, corners = _stage(path, settings, size, SAMPLES["still"])
+    scene, corners, ground, _ = _stage(path, settings, size, SAMPLES["still"])
     turn, height = VIEWS[settings["view"]]
     _aim(scene, corners, turn, height)
     if settings["view"] == "bottom":
-        bpy.data.objects["ground"].hide_render = True       # it would cover the model
+        ground.hide_render = True       # it would cover the model
     with tempfile.TemporaryDirectory(dir=out_dir) as work:
-        if not _visible(scene, work):
+        if not _visible(scene, ground, work):
             raise Stop("model.nothing-visible", "nothing of this model can be seen from this side",
                        "choose another view; if every view is empty, its surfaces are fully see-through")
         picture = _shoot(scene, work, background)
@@ -52,7 +52,7 @@ def render_still(path, settings, out_dir):
 
 def render_frames(path, settings, out_dir):
     background, size, count = _background(settings["background"]), _size(settings), settings["frames"]
-    scene, corners = _stage(path, settings, size, SAMPLES["frame"])
+    scene, corners, ground, turntable = _stage(path, settings, size, SAMPLES["frame"])
     turn, height = VIEWS["three-quarter"]
     # Stand back far enough for the widest moment, so the size does not change on the way round.
     rings = [(math.hypot(x, y), z) for x, y, z in corners]
@@ -60,15 +60,15 @@ def render_frames(path, settings, out_dir):
     _aim(scene, around, 0, height)
     with tempfile.TemporaryDirectory(dir=out_dir) as work:
         for quarter in range(4):
-            bpy.data.objects["turntable"].rotation_euler.z = math.radians(-turn) + math.pi / 2 * quarter
-            if _visible(scene, work):
+            turntable.rotation_euler.z = math.radians(-turn) + math.pi / 2 * quarter
+            if _visible(scene, ground, work):
                 break
         else:
             raise Stop("model.nothing-visible", "nothing of this model can be seen from any side", "make its surfaces less see-through and export it again")
         staged = os.path.join(work, "frames.zip")
         with zipfile.ZipFile(staged, "w") as archive:       # PNG is compressed already
             for number in range(count):
-                bpy.data.objects["turntable"].rotation_euler.z = math.radians(-turn) + 2 * math.pi * number / count
+                turntable.rotation_euler.z = math.radians(-turn) + 2 * math.pi * number / count
                 data = io.BytesIO()
                 _shoot(scene, work, background).save(data, "PNG", compress_level=3)
                 archive.writestr(zipfile.ZipInfo(f"frame_{number + 1:05d}.png"), data.getvalue())
@@ -114,10 +114,10 @@ def _stage(path, settings, size, samples):
     middle = (low + high) / 2
     fit = mathutils.Matrix.Scale(scale, 4) @ mathutils.Matrix.Translation((-middle[0], -middle[1], -low[2]))
     turned.matrix_world = fit @ turned.matrix_world
-    _hold([turned], "turntable")
+    turntable = _hold([turned], "turntable")
     corners = (corners - (middle[0], middle[1], low[2])) * scale
     _mend()
-    _light(scene, settings["shadow"])
+    ground = _light(scene, settings["shadow"])
     render, cycles = scene.render, scene.cycles
     render.engine = "CYCLES"
     render.resolution_x, render.resolution_y = size
@@ -127,7 +127,7 @@ def _stage(path, settings, size, samples):
     cycles.film_transparent_glass = True
     cycles.max_bounces, cycles.transparent_max_bounces, render.use_persistent_data = 8, 64, True
     scene.view_settings.view_transform = "Khronos PBR Neutral"      # keeps the colours the maker chose
-    return scene, corners
+    return scene, corners, ground, turntable
 
 
 def _hold(things, name):
@@ -365,6 +365,7 @@ def _light(scene, shadow):
     ground = bpy.data.objects.new("ground", ground)
     ground.is_shadow_catcher, ground.hide_render = True, not shadow
     scene.collection.objects.link(ground)
+    return ground
 
 
 def _aim(scene, corners, turn, height):
@@ -396,9 +397,9 @@ def _shoot(scene, work, background):
     return picture
 
 
-def _visible(scene, work):
+def _visible(scene, ground, work):
     """Whether the model itself, without its shadow, shows up in the picture. One ray for each pixel tells."""
-    ground, cycles = bpy.data.objects["ground"], scene.cycles
+    cycles = scene.cycles
     before = ground.hide_render, cycles.samples, cycles.use_denoising
     ground.hide_render, cycles.samples, cycles.use_denoising = True, 1, False
     try:

@@ -289,7 +289,7 @@ class RenderTests(unittest.TestCase):
         self.assertGreater(self.centre(self.draw(self.gltf(layers, material=faint), background="#ffffff"))[:3].min(), 200)
 
     def test_background_and_shadow(self):
-        path = self.obj(box((0, 0, 0), (1, 1, 1)))
+        path = self.obj(box((0, 0, 0), (1, 1, 1)), head="o ground\n")
         bare = self.draw(path, view="three-quarter")
         self.assertEqual(bare[2, 2, 3], 0)
         shaded = self.draw(path, view="three-quarter", shadow=True)
@@ -299,6 +299,7 @@ class RenderTests(unittest.TestCase):
         blue = self.draw(path, background="#0000ff")
         self.assertEqual(blue[2, 2].tolist(), [0, 0, 255, 255])
         self.assertGreater(self.draw(path, view="bottom", shadow=True)[SIZE // 2, SIZE // 2, 3], 250)
+        self.assertFalse(adapter.bpy.data.objects["ground"].hide_render)
         self.refuse(path, "settings.unknown-color", background="sky")
 
     def test_the_same_model_gives_the_same_picture(self):
@@ -309,9 +310,10 @@ class RenderTests(unittest.TestCase):
     def test_a_turn_comes_back_to_where_it_began(self):
         out = os.path.join(self.tmp, "turn")
         os.mkdir(out)
-        path = self.obj(box((-1, -1, -1), (1, 1, 1)), box((1, -0.2, -0.2), (4, 0.2, 0.2)))
+        path = self.obj(box((-1, -1, -1), (1, 1, 1)), box((1, -0.2, -0.2), (4, 0.2, 0.2)), head="o turntable\n")
         result = adapter.render_frames(path, {**SETTINGS, "frames": 8, "width": 96, "height": 64}, out)["frames"]
         self.assertEqual(result["props"], {"frames": 8, "width": 96, "height": 64})
+        self.assertAlmostEqual(adapter.bpy.data.objects["turntable"].rotation_euler.z, 0)
         self.assertEqual(os.listdir(out), ["frames.zip"])
         with zipfile.ZipFile(result["path"]) as archive:
             self.assertEqual(archive.namelist(), [f"frame_{n:05d}.png" for n in range(1, 9)])
