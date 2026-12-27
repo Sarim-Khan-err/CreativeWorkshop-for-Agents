@@ -975,6 +975,15 @@ class FillFormTests(AdapterTestCase):
         with fitz.open(path) as doc:
             return doc[0].get_text(clip=fitz.Rect(self.BOXES[key])).strip()
 
+    def test_fill_keeps_exact_decimal_text(self):
+        for number in ("123456789012345.68", "123456789012345.69", "123.40", "1e309"):
+            with self.subTest(number=number):
+                path = self.filled('{"name":' + number + '}')["path"]
+                self.assertEqual(self.stored(path)["name"], number)
+                self.assertEqual(self.seen(path, "name"), number)
+        conflict = '{"name":123456789012345.68,"name":123456789012345.69}'
+        self.assertIn("more than one answer", self.fill(conflict)["error"]["message"])
+
     def test_fill_text_checkbox_and_choices(self):
         out = self.filled({"name": "Ayesha Khan", "notes": "Line one\nLine two", "agree": True, "country": "Japan", "code": 42})
         self.assertEqual(out["props"]["filled"], 5)

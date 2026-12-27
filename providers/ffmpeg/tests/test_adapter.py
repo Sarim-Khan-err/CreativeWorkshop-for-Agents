@@ -8,6 +8,7 @@ import filecmp
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import imageio_ffmpeg
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import areas  # noqa: E402
 import camera  # noqa: E402
+import edit_blueprint as edits  # noqa: E402
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -122,12 +124,12 @@ class FFmpegAdapterTests(unittest.TestCase):
                              encoding="utf-8", env=env).stdout
         return [json.loads(line) for line in out.splitlines()]
 
-    def invoke(self, cap, port, path, settings=None):
+    def invoke(self, cap, port, path, settings=None, *, extra_inputs=None):
         out_dir = tempfile.mkdtemp(dir=self.tmp)
         fmt = os.path.splitext(path)[1].lstrip(".")
         return self.call({"method": "invoke", "params": {
             "capability": cap, "settings": settings or {},
-            "inputs": {port: {"path": path, "format": fmt}},
+            "inputs": {port: {"path": path, "format": fmt}, **(extra_inputs or {})},
             "output_dir": out_dir,
         }})[0]
 
@@ -207,6 +209,154 @@ class FFmpegAdapterTests(unittest.TestCase):
     def test_scene_detection_requires_video(self):
         res = self.invoke("video.analyze.detect-scenes@1", "video", self.audio)
         self.assertEqual(res["error"]["data"]["code"], "provider.failed")
+
+    def make_edit_clip(self, name, picture, *, audio=None):
+        path = os.path.join(tempfile.mkdtemp(dir=self.tmp), name + ".mp4")
+        args = [FFMPEG, "-v", "error", "-f", "lavfi", "-i", picture]
+        if audio:
+            args += ["-f", "lavfi", "-i", audio, "-c:a", "aac"]
+        subprocess.run(args + ["-c:v", "libx264", "-pix_fmt", "yuv420p", path],
+                       check=True, capture_output=True)
+        return path
+
+    def extract_edit(self, path, settings=None):
+        reply = self.invoke("video.analyze.edit-blueprint@1", "video", path, settings)
+        self.assertIn("result", reply, reply)
+        blueprint = reply["result"]["outputs"]["blueprint"]
+        with open(blueprint["path"], encoding="utf-8") as stream:
+            return blueprint, json.load(stream)
+
+    def apply_edit(self, path, blueprint, extras=""):
+        return self.invoke("video.timeline.apply-edit-blueprint@1", "video", path,
+                           {"extra_videos": extras}, extra_inputs={"blueprint": blueprint})
+
+    def test_edit_blueprint_measures_reference_cuts_color_and_audio(self):
+        reference = self.make_edit_clip(
+            "reference",
+            "color=black:s=96x64:r=10:d=2,geq=lum='if(lt(N,6),45,170)+30*X/W':cb=128:cr=145,setsar=4/3",
+            audio="aevalsrc='0.7*sin(2*PI*440*t)*(between(t,0.2,0.29)+between(t,1.15,1.24))':s=16000:d=3",
+        )
+        blueprint, data = self.extract_edit(reference)
+        self.assertEqual(blueprint["props"]["shot_count"], 2)
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["video"]["aspect_ratio"], {"numerator": 2, "denominator": 1})
+        self.assertEqual(data["video"]["fps"], {"numerator": 10, "denominator": 1})
+        self.assertEqual(data["cuts_seconds"], [0.6])
+        self.assertEqual(data["shot_durations_seconds"], [0.6, 1.4])
+        self.assertGreater(data["color"]["contrast"], 50)
+        self.assertGreater(data["color"]["mean_rgb"][0], data["color"]["mean_rgb"][2])
+        self.assertGreater(data["color"]["dominant_colors"][0]["share"], 0.1)
+        self.assertEqual(len(data["audio"]["energy_dbfs"]), 40)
+        self.assertIsNone(data["audio"]["energy_dbfs"][0])
+        self.assertEqual(len(data["audio"]["onset_peaks_seconds"]), 2)
+        for onset, expected in zip(data["audio"]["onset_peaks_seconds"], (0.2, 1.15)):
+            self.assertAlmostEqual(onset, expected, delta=0.05)
+        _, high_threshold = self.extract_edit(reference, {"threshold": 100})
+        self.assertEqual(high_threshold["cuts_seconds"], [])
+
+    def test_apply_blueprint_matches_clip_boundaries_and_keeps_target_audio(self):
+        reference = self.make_edit_clip(
+            "timing", "color=black:s=96x64:r=10:d=2,drawbox=color=white:t=fill:enable='gte(n,6)'",
+        )
+        first = self.make_edit_clip(
+            "first", "color=0x404040:s=80x64:r=20:d=1",
+            audio="aevalsrc='0.6*sin(2*PI*440*t)*between(t,0.45,0.7)':s=16000:d=1",
+        )
+        second = self.make_edit_clip("second, silent", "color=0xa0a0a0:s=64x80:r=15:d=1")
+        blueprint, reference_data = self.extract_edit(reference)
+        self.assertEqual(reference_data["audio"]["energy_dbfs"], [])
+        self.assertEqual(reference_data["audio"]["onset_peaks_seconds"], [])
+        reply = self.apply_edit(first, blueprint, second)
+        self.assertIn("result", reply, reply)
+        video = reply["result"]["outputs"]["video"]
+        self.assertEqual((video["props"]["width"], video["props"]["height"]), (96, 64))
+        frames = subprocess.run(
+            [FFMPEG, "-v", "error", "-i", video["path"], "-map", "0:v",
+             "-vf", "crop=16:16,scale=1:1,format=gray", "-f", "rawvideo", "-"],
+            check=True, capture_output=True,
+        ).stdout
+        self.assertEqual(len(frames), 20)
+        self.assertLess(max(frames[:6]) + 96, min(frames[6:]))
+        _, data = self.extract_edit(video["path"])
+        self.assertEqual(data["video"]["fps"], {"numerator": 10, "denominator": 1})
+        self.assertEqual(data["cuts_seconds"], [0.6])
+        self.assertAlmostEqual(data["audio"]["onset_peaks_seconds"][0], 0.27, delta=0.06)
+        self.assertTrue(all(level is None or level < -65 for level in data["audio"]["energy_dbfs"][14:]))
+
+    def test_apply_blueprint_retimes_a_single_silent_clip_at_fractional_rate(self):
+        reference = self.make_edit_clip(
+            "fractional",
+            "color=black:s=64x64:r=24000/1001:d=1,drawbox=color=white:t=fill:enable='between(n,5,13)'",
+        )
+        target = self.make_edit_clip(
+            "one target",
+            "color=gray:s=64x64:r=24:d=1.5,geq=lum='40+60*floor(N/12)':cb=128:cr=128",
+        )
+        blueprint, data = self.extract_edit(reference)
+        self.assertEqual(blueprint["props"]["shot_count"], 3)
+        self.assertEqual(data["video"]["fps"], {"numerator": 24000, "denominator": 1001})
+        reply = self.apply_edit(target, blueprint)
+        self.assertIn("result", reply, reply)
+        result = reply["result"]["outputs"]["video"]
+        self.assertFalse(result["props"]["has_audio"])
+        frames = subprocess.run(
+            [FFMPEG, "-v", "error", "-i", result["path"], "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "-"],
+            check=True, capture_output=True,
+        ).stdout
+        self.assertEqual(len(frames), 24)
+        self.assertLess(max(frames[:5]), min(frames[5:14]))
+        self.assertLess(max(frames[5:14]), min(frames[14:]))
+
+    def test_edit_blueprint_coalesces_a_vfr_cut_before_the_first_output_frame(self):
+        reference = os.path.join(self.tmp, "two milliseconds.mp4")
+        picture = ("color=black:s=96x64:r=30:d=1,"
+                   "drawbox=color=white:t=fill:enable='eq(n,1)+gte(n,15)',"
+                   "settb=1/16000,setpts='if(eq(N,1),32,PTS)'")
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", picture, "-c:v", "libx264", "-bf", "0",
+                        "-enc_time_base:v", "filter", "-fps_mode", "passthrough", reference],
+                       check=True, capture_output=True)
+        blueprint, data = self.extract_edit(reference)
+        target = self.make_edit_clip("different footage", "color=red:s=96x64:r=24:d=1")
+        reply = self.apply_edit(target, blueprint)
+        self.assertIn("result", reply, reply)
+        self.assertEqual(data["video"]["fps"], {"numerator": 30, "denominator": 1})
+        self.assertEqual(data["measured_cuts_seconds"], [0.002, 0.5])
+        self.assertEqual(data["cuts_seconds"], [0.5])
+        self.assertEqual(data["shot_durations_seconds"], [0.5, 0.5])
+        self.assertEqual(blueprint["props"]["shot_count"], 2)
+        output = reply["result"]["outputs"]["video"]
+        self.assertAlmostEqual(output["props"]["duration"], 1, places=3)
+
+    def test_edit_blueprint_refuses_references_outside_renderer_limits(self):
+        for name, picture, message in (
+            ("fast", "color=black:s=64x64:r=300:d=0.1", "frame rate"),
+            ("wide", "color=black:s=200x200:r=10:d=0.2,setsar=100/1", "frame size"),
+            ("busy", f"color=black:s=64x64:r=30:d={2 * (edits.MAX_SHOTS + 1) / 30 + 0.01},"
+                     "drawbox=color=white:t=fill:enable='mod(floor(n/2),2)'", "shots"),
+        ):
+            with self.subTest(name=name):
+                reference = self.make_edit_clip(name, picture)
+                reply = self.invoke("video.analyze.edit-blueprint@1", "video", reference)
+                error = reply["error"]["data"]
+                self.assertEqual(error["code"], "video.edit-reference-limit")
+                self.assertIn(message, error["message"])
+
+    def test_apply_blueprint_reports_invalid_timing_and_incompatible_clip_counts(self):
+        blueprint, data = self.extract_edit(self.video, {"threshold": 100})
+        reply = self.apply_edit(self.video, blueprint, self.video)
+        self.assertEqual(reply["error"]["data"]["code"], "video.edit-clip-count")
+        too_many = {**data, "duration_seconds": edits.MAX_SHOTS + 1, "cuts_seconds": list(range(1, edits.MAX_SHOTS + 1)),
+                    "shot_durations_seconds": [1] * (edits.MAX_SHOTS + 1)}
+        too_wide = {**data, "video": {**data["video"], "height": 200, "aspect_ratio": {"numerator": 100, "denominator": 1}}}
+        too_fast = {**data, "video": {**data["video"], "fps": {"numerator": 300, "denominator": 1}}}
+        for malformed in ({"version": 9}, {**data, "cuts_seconds": [0.01], "shot_durations_seconds": [0.01, 1.99]},
+                          too_many, too_wide, too_fast):
+            with self.subTest(data=malformed):
+                with open(blueprint["path"], "w", encoding="utf-8") as stream:
+                    json.dump(malformed, stream)
+                error = self.apply_edit(self.video, blueprint)["error"]["data"]
+                self.assertEqual(error["code"], "video.invalid-blueprint")
+                self.assertIn("Extract a fresh", error["fix"])
 
     def test_video_to_gif_and_thumbnail_and_audio_extract(self):
         gif = self.invoke("video.format.to-animation@1", "video", self.video, {"format": "gif", "fps": 8, "width": 120})
@@ -791,6 +941,92 @@ class FFmpegAdapterTests(unittest.TestCase):
         path = os.path.join(self.tmp, name)
         subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", source, *options, path], check=True, capture_output=True)
         return path
+
+    def wide_clip(self, name="wide.mp4", size="180x144", aspect="64/45", box="70:100"):
+        """A white square in the middle of a black picture, as a DV or DVD file stores it: squeezed."""
+        w, h = box.split(":")
+        return self.make(name, f"color=black:s={size}:r=10:d=1.5",
+                         "-vf", f"drawbox=x=(iw-{w})/2:y=(ih-{h})/2:w={w}:h={h}:c=white:t=fill,setsar={aspect}",
+                         "-pix_fmt", "yuv420p")
+
+    def white_box(self, path, left=0, width=None, at="0.5", *, top=0, height=None):
+        """The width and height of the white area in part of one frame. The file must have square pixels."""
+        facts = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True).stderr
+        self.assertRegex(facts, r"SAR 1:1\b")
+        found = subprocess.run([FFMPEG, "-hide_banner", "-ss", at, "-i", path, "-frames:v", "1", "-vf",
+                                f"crop={width or 'iw'}:{height or 'ih'}:{left}:{top},format=gray,bbox=min_val=128", "-f", "null", "-"],
+                               capture_output=True, text=True).stderr
+        return tuple(int(v) for v in re.search(r" w:(\d+) h:(\d+)", found).groups())
+
+    def assertSquare(self, box):
+        self.assertGreater(box[1], 20)
+        self.assertAlmostEqual(box[0] / box[1], 1, delta=0.05)
+
+    def test_joined_clips_keep_the_shape_of_non_square_pixels(self):
+        wide = self.wide_clip()
+        plain = self.wide_clip("plain.mp4", "256x144", "1", "100:100")
+        for cap, settings in (("video.timeline.concat@1", {}), ("video.transition.crossfade@1", {"duration": 0.2})):
+            for first, second in ((wide, plain), (plain, wide)):
+                with self.subTest(cap=cap, first=os.path.basename(first)):
+                    res = self.invoke(cap, "video", first, {**settings, "extra_videos": second})
+                    out = res["result"]["outputs"]["video"]
+                    self.assertEqual((out["props"]["width"], out["props"]["height"]), (256, 144))
+                    self.assertSquare(self.white_box(out["path"]))
+                    self.assertSquare(self.white_box(out["path"], at="2.2"))
+
+    def test_stacked_clips_keep_the_shape_of_non_square_pixels(self):
+        wide = self.wide_clip()
+        plain = self.wide_clip("plain.mp4", "256x144", "1", "100:100")
+        for first, second in ((wide, plain), (plain, wide)):
+            with self.subTest(first=os.path.basename(first)):
+                res = self.invoke("video.composite.stack@1", "video", first, {"second_video": second})
+                out = res["result"]["outputs"]["video"]
+                self.assertEqual((out["props"]["width"], out["props"]["height"]), (512, 144))
+                self.assertSquare(self.white_box(out["path"], 0, 256))
+                self.assertSquare(self.white_box(out["path"], 256, 256))
+
+    def test_stack_fits_different_display_aspects_in_the_first_clips_cells(self):
+        wide = self.wide_clip()  # 180x144 stored, 256x144 displayed
+        plain = self.wide_clip("plain.mp4", "180x144", "1", "100:100")
+        for first, second, width in ((wide, plain, 256), (plain, wide, 180)):
+            for layout in ("horizontal", "vertical"):
+                with self.subTest(first=os.path.basename(first), layout=layout):
+                    settings = {"second_video": second, "layout": layout}
+                    res = self.invoke("video.composite.stack@1", "video", first, settings)
+                    out = res["result"]["outputs"]["video"]
+                    dx, dy = (width, 0) if layout == "horizontal" else (0, 144)
+                    self.assertEqual((out["props"]["width"], out["props"]["height"]), (width + dx, 144 + dy))
+                    self.assertSquare(self.white_box(out["path"], width=width, height=144))
+                    box = self.white_box(out["path"], left=dx, top=dy, width=width, height=144)
+                    self.assertSquare(box)
+                    self.assertAlmostEqual(box[1], 70 if second == wide else 100, delta=2)
+
+    def test_reframed_clips_keep_the_shape_of_non_square_pixels(self):
+        wide = self.wide_clip()
+        for mode in ("crop", "pad", "blur"):
+            with self.subTest(mode=mode):
+                res = self.invoke("video.transform.reframe@1", "video", wide, {"mode": mode, "aspect": "16:9", "width": 256})
+                self.assertSquare(self.white_box(res["result"]["outputs"]["video"]["path"]))
+        faces = os.path.join(self.tmp, "wide-faces.json")
+        with open(faces, "w", encoding="utf-8") as f:
+            json.dump({"duration": 1.5, "faces": [{"boxes": [[n / 10, 0.4, 0.3, 0.2, 0.3] for n in range(15)]}]}, f)
+        out = self.run_with("video.transform.reframe@1", {"video": wide, "faces": faces},
+                            {"mode": "follow", "aspect": "1:1", "width": 144})["result"]["outputs"]["video"]["path"]
+        self.assertSquare(self.white_box(out))
+
+    def test_a_turned_clip_with_non_square_pixels_keeps_its_shape(self):
+        stored = self.wide_clip()
+        turned = os.path.join(self.tmp, "turned.mp4")
+        subprocess.run([FFMPEG, "-y", "-display_rotation", "90", "-i", stored, "-c", "copy", turned],
+                       check=True, capture_output=True)
+        out = self.invoke("video.timeline.concat@1", "video", turned)["result"]["outputs"]["video"]
+        self.assertGreater(out["props"]["height"], out["props"]["width"])
+        self.assertSquare(self.white_box(out["path"]))
+
+    def test_a_pixel_shape_that_is_only_rounding_changes_nothing(self):
+        clip = self.wide_clip("almost.mp4", "160x120", "1279/1280", "60:60")
+        out = self.invoke("video.timeline.concat@1", "video", clip)["result"]["outputs"]["video"]
+        self.assertEqual((out["props"]["width"], out["props"]["height"]), (160, 120))
 
     def pixel(self, path, x, y, decoder=()):
         """One (r, g, b, a) pixel of the first frame."""

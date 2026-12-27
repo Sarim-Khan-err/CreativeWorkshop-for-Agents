@@ -1,0 +1,14 @@
+capability: video.timeline.apply-edit-blueprint
+version: 1.0.0
+summary: Retime target footage to a reference edit blueprint and match its framing and overall color.
+inputs:
+  video: { type: Video, primary: true }
+  blueprint: { type: Data, description: "the JSON produced by video.analyze.edit-blueprint" }
+outputs:
+  video: { type: Video, primary: true }
+settings:
+  extra_videos:
+    type: string
+    default: ""
+    description: Comma-separated paths to additional clips, in shot order. With one video, consecutive sections fill the shots.
+deterministic: true

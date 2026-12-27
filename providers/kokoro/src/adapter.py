@@ -83,7 +83,9 @@ def _voice(name, language):
 
 
 def _network():
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"       # the engine reports its use to Microsoft unless this is set before it loads
     import onnxruntime
+    onnxruntime.disable_telemetry_events()          # Windows ignores that setting and needs this call
     onnxruntime.set_default_logger_severity(3)
     return onnxruntime.InferenceSession(os.path.join(MODEL, "kokoro.onnx"), providers=["CPUExecutionProvider"])
 

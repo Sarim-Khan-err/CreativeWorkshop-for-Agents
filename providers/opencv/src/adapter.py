@@ -132,7 +132,25 @@ def preview(path, settings, out_dir):
                             "Check available disk space, output permissions and MP4 encoder support.") from exc
 
 
+def replace_surface(path, settings, out_dir, artwork):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import surface
+    try:
+        return {"video": surface.replace(path, artwork, settings, out_dir)}
+    except surface.DecodeError as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except surface.Lost as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "trim the video to the part where the whole surface is visible, mark the corners in another "
+                            "frame with 'at', or change 'surroundings'") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc),
+                            "take a still with video.frames.thumbnail and read the four corners from it") from exc
+
+
 HANDLERS = {"video.analyze.track-faces": ("video", track_faces),
+            "video.composite.replace-surface": ("video", replace_surface),
             "video.generate.blocking": ("plan", preview)}
 
 
@@ -146,7 +164,8 @@ def invoke(params):
         raise ProviderError("provider.unsupported", f"opencv does not implement {capability}",
                             "check the bindings in machine.yaml")
     port, handler = HANDLERS[capability]
-    return {"outputs": handler(params["inputs"][port]["path"], params.get("settings") or {}, params["output_dir"])}
+    others = {name: item["path"] for name, item in params["inputs"].items() if name != port}
+    return {"outputs": handler(params["inputs"][port]["path"], params.get("settings") or {}, params["output_dir"], **others)}
 
 
 METHODS = {"describe": describe, "invoke": invoke}

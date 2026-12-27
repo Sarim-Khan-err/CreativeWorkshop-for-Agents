@@ -7,11 +7,13 @@ import json
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 from PIL import Image, ImageCms
 
@@ -306,6 +308,20 @@ class Adapter(unittest.TestCase):
             "output_dir": self.dir,
         }})[0]["result"]["outputs"]["sprite_sheet"]
         self.assertEqual(_open_copy(result["path"]).getpixel((0, 0)), pixel)
+
+    def test_resampling_a_transparent_color_matches_explicit_alpha(self):
+        image = Image.new("RGB", (78, 56), "blue")
+        image.paste("red", (14, 10, 64, 46))
+        image.save(self.rgba, transparency=(0, 0, 255))
+        explicit = self.png("explicit.png", _open_copy(self.rgba).convert("RGBA"))
+        for op, settings in (("resize", {"width": 39}), ("scale", {"factor": 0.5}),
+                             ("rotate", {"degrees": 45, "expand": True})):
+            with self.subTest(operation=op):
+                results = []
+                for path in (self.rgba, explicit):
+                    out = self.invoke("image.geometry." + op, settings, path)["result"]["outputs"]["image"]
+                    results.append(_open_copy(out["path"]).convert("RGBA"))
+                self.assertEqual(results[0], results[1])
 
     def test_invert_keeps_a_png_transparent_color(self):
         image = Image.new("RGB", (2, 1), (10, 20, 30))
@@ -761,6 +777,22 @@ class Adapter(unittest.TestCase):
                                      ("image.adjust.auto-enhance@1", {"mode": "equalize"}),
                                      ("image.adjust.threshold@1", {"auto": True})):
             self.assertIn("result", self.invoke(capability, settings, path))
+
+    def test_flip_refuses_16_bit_color_png_before_precision_loss(self):
+        from PIL import PngImagePlugin
+
+        for color_type, channels in ((2, 3), (6, 4)):
+            with self.subTest(channels=channels):
+                with open(self.rgba, "wb") as f:
+                    f.write(b"\x89PNG\r\n\x1a\n")
+                    PngImagePlugin.putchunk(f, b"IHDR", struct.pack(">IIBBBBB", 2, 1, 16, color_type, 0, 0, 0))
+                    row = b"\x00" + b"\x80\x00" * channels + b"\x80\x01" * channels
+                    PngImagePlugin.putchunk(f, b"IDAT", zlib.compress(row))
+                    PngImagePlugin.putchunk(f, b"IEND", b"")
+                response = self.invoke("image.geometry.flip")
+                self.assertNotIn("result", response)
+                self.assertIn("16-bit", response["error"]["data"]["message"])
+                self.assertFalse(os.path.exists(os.path.join(self.dir, "image.png")))
 
     def test_16_bit_grays_are_scaled_not_clipped_to_white(self):
         path = self.png("deep.png", Image.new("I;16", (8, 8), 20000))  # 78 in 8-bit

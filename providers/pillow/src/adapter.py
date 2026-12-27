@@ -37,6 +37,9 @@ def _open(ref, *, require_single_frame=False):
             raise ValueError("This operation requires a single-frame image to avoid losing pages or frames")
         fmt = im.format
         info = dict(im.info)
+        # After loading, Pillow exposes 16-bit color PNGs as ordinary 8-bit RGB(A).
+        info["png_depth_loss"] = fmt == "PNG" and any(
+            tile.args in ("RGB;16B", "RGBA;16B", "LA;16B") for tile in im.tile)
         im.load()
         copied = im.copy()
         copied.format = fmt
@@ -1460,8 +1463,12 @@ def invoke(params):
     keeps_depth = capability in KEEPS_16_BIT or (
         capability == "image.format.convert" and settings["format"] in ("png", "tiff")) or (
         capability == "image.geometry.slice" and settings.get("format", "png") == "png")
+    if image.info.pop("png_depth_loss", False) and keeps_depth and capability != "image.analyze.properties":
+        raise ValueError("Cannot preserve 16-bit color PNG samples. Convert to 8-bit explicitly before editing.")
     if not keeps_depth:
         image = _to_8bit(image)
+    if capability in NEEDS_PIXELS and image.mode in ("RGB", "L") and _has_alpha(image):
+        image = image.convert("RGBA" if image.mode == "RGB" else "LA")
     if (image.mode in ("P", "PA", "1") and capability in NEEDS_PIXELS) or (image.mode == "CMYK" and (
             capability in IMAGE_TO_IMAGE and capability != "image.color.convert-profile"
             or capability == "image.geometry.slice" and settings.get("format", "png") != "jpeg"

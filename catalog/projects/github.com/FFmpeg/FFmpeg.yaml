@@ -50,6 +50,7 @@ selected_for:
 - audio.restore.denoise
 - audio.synthesize.tone
 - video.analyze.compare-quality
+- video.analyze.edit-blueprint
 - video.audio.extract
 - video.audio.mix-in
 - video.audio.mute
@@ -73,6 +74,7 @@ selected_for:
 - video.subtitle.add-track
 - video.subtitle.burn-in
 - video.subtitle.convert
+- video.timeline.apply-edit-blueprint
 - video.timeline.change-speed
 - video.timeline.concat
 - video.timeline.cut-out

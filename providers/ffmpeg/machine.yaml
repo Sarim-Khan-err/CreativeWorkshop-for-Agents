@@ -58,6 +58,7 @@ bindings:
   - audio.restore.denoise@1
   - audio.synthesize.tone@1
   - video.analyze.detect-scenes@1
+  - video.analyze.edit-blueprint@1
   - video.analyze.social-ready@1
   - video.audio.extract@1
   - video.audio.mix-in@1
@@ -83,6 +84,7 @@ bindings:
   - video.subtitle.add-track@1
   - video.subtitle.burn-in@1
   - video.subtitle.convert@1
+  - video.timeline.apply-edit-blueprint@1
   - video.timeline.change-speed@1
   - video.timeline.concat@1
   - video.timeline.cut-out@1
@@ -94,7 +96,7 @@ bindings:
   - video.transform.scale@1
   - video.transition.crossfade@1
 
-version: 0.7.0
+version: 0.8.0
 status: experimental
 license: Apache-2.0
 maintainers: []

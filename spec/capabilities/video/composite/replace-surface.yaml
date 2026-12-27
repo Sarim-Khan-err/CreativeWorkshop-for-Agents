@@ -1,0 +1,15 @@
+capability: video.composite.replace-surface
+version: 1.0.0
+summary: Replace a sign, screen, label or logo in a moving shot with your own artwork, such as garbled text in AI video.
+inputs:
+  video:   { type: Video, primary: true, description: "one shot without cuts, up to 60 seconds" }
+  artwork: { type: Image, description: "stretched to the four corners, so give it the proportions of the real surface; transparent parts show the video" }
+outputs:
+  video: { type: Video, primary: true, description: "the same shot with its sound" }
+settings:
+  corners:       { type: string, default: "0.3,0.3 0.7,0.3 0.7,0.7 0.3,0.7", description: "x,y of the surface's top left, top right, bottom right and bottom left corners in the frame at 'at', as shares of the picture (0 to 1) or in pixels" }
+  at:            { type: number, minimum: 0, maximum: 60, default: 0, description: "second at which the corners were read; pick a frame that shows the whole surface" }
+  surroundings:  { type: number, minimum: 0.05, maximum: 1, default: 0.35, description: "how far around the surface things move with it, as a share of its size; use 0.05 to 0.1 for a phone in a hand" }
+  match_light:   { type: boolean, default: true, description: "give the artwork the light and shadows of the surface; turn off for a glowing screen" }
+  keep_in_front: { type: boolean, default: true, description: "leave people and things that pass in front of the surface visible" }
+deterministic: true

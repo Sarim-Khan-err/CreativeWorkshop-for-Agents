@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
+from fractions import Fraction
 
 import imageio_ffmpeg
 from fontTools.ttLib import TTFont
@@ -22,6 +23,7 @@ from fontTools.ttLib import TTFont
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
 import areas as hiding  # noqa: E402
 import camera  # noqa: E402
+import edit_blueprint as edits  # noqa: E402
 
 PROVIDER = "ffmpeg"
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -64,8 +66,8 @@ def _even_frame(args):
     return args
 
 
-def _run(args, cwd=None):
-    if "libx264" in args:
+def _run(args, cwd=None, *, even_frame=True):
+    if even_frame and "libx264" in args:
         args = _even_frame(args)
     cmd = [FFMPEG, "-hide_banner", "-y", "-nostdin"] + args
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd)
@@ -108,7 +110,7 @@ def _probe(path, *, exclude_cover_art=False):
         text = "\n".join(line for line in text.splitlines() if "(attached pic)" not in line)
     info = {"duration": 0.0, "width": 0, "height": 0, "sample_rate": 44100, "has_video": False, "has_audio": False,
             "fps": 0.0, "tick_rate": 0.0, "video_codec": None, "pixels": None, "audio_codec": None, "channels": 0, "hdr": False,
-            "alpha": False}
+            "alpha": False, "pixel_aspect": 1.0}
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
     if m:
         info["duration"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
@@ -128,9 +130,13 @@ def _probe(path, *, exclude_cover_art=False):
         info["tick_rate"] = float(ticks.group(1)) * (1000 if ticks.group(2) else 1) if ticks else 0.0
         info["hdr"] = bool(re.search(r"arib-std-b67|smpte2084", line))
         info["alpha"] = bool(re.search(r"alpha_mode\s*:\s*1", text[vm.start():]))
+        shape = re.search(r"\[SAR (\d+):(\d+)", line)
+        if shape and int(shape[1]) and int(shape[2]):
+            info["pixel_aspect"] = int(shape[1]) / int(shape[2])
         turned = re.search(r"rotation of (-?[\d.]+)", text[vm.start():])
         if turned and round(abs(float(turned.group(1)))) % 180 == 90:     # a phone held upright
             info["width"], info["height"] = info["height"], info["width"]
+            info["pixel_aspect"] = 1 / info["pixel_aspect"]
     am = re.search(r"Stream #\d+:\d+[^:]*: Audio:.*?,\s*(\d+)\s*Hz", text)
     if am:
         info["has_audio"] = True
@@ -146,6 +152,21 @@ def _probe(path, *, exclude_cover_art=False):
 def _sdr(info):
     """The filter that brings an HDR picture to ordinary colours, or nothing for any other picture."""
     return HDR_TO_SDR if info["hdr"] else ""
+
+
+def _stretched(info):
+    """DV and DVD store pixels that are not square. Under 1% is only rounding, so leave those pictures alone."""
+    return abs(info["pixel_aspect"] - 1) >= 0.01
+
+
+def _shown_width(info):
+    """The width that players show, for a picture of the stored height."""
+    return round(info["width"] * info["pixel_aspect"]) if _stretched(info) else info["width"]
+
+
+def _square(info):
+    """The filter that gives a picture square pixels in its shown shape, or nothing when it has them."""
+    return f"scale={_shown_width(info)}:{info['height']}:flags=lanczos,setsar=1," if _stretched(info) else ""
 
 
 def _picture(path, info):
@@ -533,8 +554,7 @@ def audio_synthesize_tone(spec_path, s, out_dir):
 
 # ---------------------------------------------------------------- video & subtitle handlers
 
-def video_analyze_detect_scenes(inp, s, out_dir):
-    threshold = float(s.get("threshold", 10))
+def _scene_cuts(inp, threshold):
     filters = (f"scale=320:180,format=yuv420p,settb=AVTB,scdet=threshold={threshold},"
                "metadata=add:key=lavfi.scd.time:value=start:enable='not(n)',"
                r"metadata=print:key=lavfi.scd.time:file='pipe\:2'")
@@ -544,11 +564,199 @@ def video_analyze_detect_scenes(inp, s, out_dir):
     if not frames or frames[0][1] != "start":
         raise RuntimeError("Missing timestamp for the first video frame")
     start_us = int(frames[0][0])
-    cuts = [(int(pts) - start_us) / 1_000_000 for pts, tag in frames if tag != "start"]
+    return [(int(pts) - start_us) / 1_000_000 for pts, tag in frames if tag != "start"]
+
+
+def video_analyze_detect_scenes(inp, s, out_dir):
+    cuts = _scene_cuts(inp, float(s.get("threshold", 10)))
     path = os.path.join(out_dir, "cuts.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"count": len(cuts), "cuts_seconds": cuts}, f, indent=2)
     return {"cuts": {"path": path, "format": "json", "props": {"count": len(cuts)}}}
+
+
+def _edit_video_info(path):
+    info = _probe(path, exclude_cover_art=True)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "The edit needs a video stream", "Choose a file with a moving picture")
+    stderr = _run(["-copyts", "-start_at_zero", "-i", path, "-map", "0:V:0",
+                   "-vf", "showinfo", "-frames:v", "1", "-f", "null", "-"])
+    rate = re.search(r"config in time_base: (\d+/\d+), frame_rate: (\d+/\d+)", stderr)
+    first = re.search(r"n:\s*0\s+pts:\s*(-?\d+)\s+pts_time:[^\n]*?sar:(\d+/\d+) s:(\d+)x(\d+)", stderr)
+    if not rate or not first:
+        raise Stop("video.edit-timing", "The video frame timing could not be read", "Convert the video to MP4 and retry")
+    ticks, fps = map(Fraction, rate.groups())
+    pts, sar, width, height = first.groups()
+    width, height = int(width), int(height)
+    # Measure the decoded video clock independently of any longer audio stream.
+    timing = _run(["-loglevel", "error", "-xerror", "-i", path, "-map", "0:V:0",
+                   "-vf", "settb=AVTB,setpts=PTS-STARTPTS", "-enc_time_base", "filter", "-fps_mode", "passthrough",
+                   "-progress", "pipe:2", "-f", "null", "-"])
+    progress = re.findall(r"^out_time_us=(\d+)$", timing, re.MULTILINE)
+    if not progress or not int(progress[-1]) or fps <= 0:
+        raise Stop("video.edit-timing", "The video has no usable duration or frame rate", "Convert the video to MP4 and retry")
+    return {**info, "width": width, "height": height, "rate": fps,
+            "aspect": Fraction(width, height) * (Fraction(sar) or 1),
+            "start": int(pts) * ticks, "duration": int(progress[-1]) / 1_000_000}
+
+
+def _edit_color_samples(path, info):
+    filters = _sdr(info) + "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.5)',scale=16:16,format=rgb24"
+    result = subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+         "-i", path, "-map", "0:V:0", "-vf", filters, "-fps_mode", "passthrough",
+         "-c:v", "rawvideo", "-threads:v", "1", "-f", "rawvideo", "-"],
+        capture_output=True,
+    )
+    if result.returncode or not result.stdout:
+        raise Stop("video.edit-color", "The video color could not be sampled", "Check that the video decodes correctly")
+    return result.stdout
+
+
+def _edit_audio_clock(info, rate):
+    return f"asetpts=PTS-({info['start']})/TB,aresample={rate}:async=1:first_pts=0"
+
+
+def _edit_audio_profile(path, info):
+    window = 0.05
+    levels = []
+    if info["has_audio"]:
+        duration = info["duration"]
+        filters = (_edit_audio_clock(info, 16000) + f",apad=whole_dur={duration},atrim=duration={duration},"
+                   "asetnsamples=n=800:p=0,astats=metadata=1:reset=1,"
+                   r"ametadata=print:key=lavfi.astats.Overall.RMS_level:file='pipe\:2'")
+        stderr = _run(["-loglevel", "error", "-xerror", "-copyts", "-start_at_zero", "-i", path,
+                       "-map", "0:a:0", "-af", filters, "-f", "null", "-"])
+        levels = [_measured(value) for value in re.findall(r"lavfi\.astats\.Overall\.RMS_level=(\S+)", stderr)]
+    return edits.audio_profile(levels, window)
+
+
+def video_analyze_edit_blueprint(inp, s, out_dir):
+    info = _edit_video_info(inp)
+    duration = info["duration"]
+    threshold = float(s.get("threshold", 10))
+    video = {"width": info["width"], "height": info["height"], "fps": edits.ratio(info["rate"]),
+             "aspect_ratio": edits.ratio(info["aspect"])}
+    try:
+        rate, _, _, _ = edits.render_geometry(video)
+        cuts = sorted({cut for cut in _scene_cuts(inp, threshold) if 0 < cut < duration})
+        timing = edits.timing_on_grid(duration, cuts, rate)
+    except ValueError as exc:
+        raise Stop("video.edit-reference-limit", f"Cannot create a renderable blueprint: {exc}",
+                   "Choose a reference that fits the limit above, or raise the cut threshold for fewer shots") from exc
+    data = {
+        "version": 1,
+        **timing,
+        "video": video,
+        "color": edits.color_profile(_edit_color_samples(inp, info)),
+        "audio": _edit_audio_profile(inp, info),
+    }
+    path = os.path.join(out_dir, "edit-blueprint.json")
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2, allow_nan=False)
+    return {"blueprint": {"path": path, "format": "json", "props": {"shot_count": len(timing["shot_durations_seconds"])}}}
+
+
+def _edit_parameters(data):
+    try:
+        return edits.render_parameters(data)
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise Stop("video.invalid-blueprint", f"The edit blueprint is invalid: {exc}",
+                   "Extract a fresh version 1 blueprint with video.analyze.edit-blueprint") from exc
+
+
+def _edit_shot_filters(index, video_input, audio_input, info, trim, start, end, frame_start, frame_end, rate, picture):
+    frames = frame_end - frame_start
+    speed = (end - start) / float(frames / rate)
+    filters = [
+        f"{video_input}{trim},settb=AVTB,"
+        f"setpts=(PTS-STARTPTS)/{speed:.12g},{_sdr(info)}"
+        f"tpad=stop_mode=clone:stop_duration={float(2 / rate):.9f},fps={rate}:start_time=0,"
+        f"tpad=stop_mode=clone:stop={frames},trim=end_frame={frames},{picture}[v{index}]",
+    ]
+    if audio_input:
+        samples = round(frame_end * 48000 / rate) - round(frame_start * 48000 / rate)
+        if info["has_audio"]:
+            audio = (f"{audio_input}{_edit_audio_clock(info, 48000)},aformat=channel_layouts=stereo,"
+                     f"apad,atrim=start={start:.9f}:end={end:.9f},asetpts=PTS-STARTPTS,"
+                     f"{_atempo_chain(speed)},apad")
+        else:
+            audio = "anullsrc=r=48000:cl=stereo"
+        filters.append(f"{audio},atrim=end_sample={samples},asetpts=N/SR/TB[a{index}]")
+    return filters
+
+
+def video_timeline_apply_edit_blueprint(inp, s, out_dir, blueprint):
+    try:
+        with open(blueprint, encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise Stop("video.invalid-blueprint", "The edit blueprint could not be read as JSON",
+                   "Supply the JSON file from video.analyze.edit-blueprint") from exc
+    rate, aspect, width, height, boundaries, reference_color = _edit_parameters(data)
+    clips = [inp, *_split_paths(s.get("extra_videos", ""))]
+    shots = len(boundaries) - 1
+    if len(clips) not in (1, shots):
+        raise Stop("video.edit-clip-count", f"The blueprint has {shots} shots and you supplied {len(clips)} clips",
+                   "Supply a single video or one clip per shot in edit order")
+    for clip in clips:
+        if not os.path.isfile(clip):
+            raise Stop("video.edit-missing-clip", f"The target clip does not exist: {clip}",
+                       "Check the paths of the target clips")
+    infos = [_edit_video_info(clip) for clip in clips]
+    sar = aspect * height / width
+    source_color = edits.color_profile(b"".join(_edit_color_samples(clip, info) for clip, info in zip(clips, infos)))
+    picture = (f"{edits.grade(source_color, reference_color)},"
+               f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1,"
+               f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar={sar}:max=2147483647,format=yuv420p")
+    sound = any(info["has_audio"] for info in infos)
+    filters = []
+    split_target = len(clips) == 1 and shots > 1
+    if split_target:
+        # Cut on a source frame grid so a variable-rate gap cannot leave an empty shot.
+        source_rate = infos[0]["rate"]
+        source_frames = round(Fraction(str(infos[0]["duration"])) * source_rate)
+        if source_frames < shots:
+            raise Stop("video.edit-short-target", "The target is too short to fill the blueprint's shots",
+                       "Use a longer target video or supply one clip per shot")
+        source_bounds = [round(Fraction(index * source_frames, shots)) for index in range(shots + 1)]
+        pads = "".join(f"[source{index}]" for index in range(shots))
+        filters.append(f"[0:V:0]setpts=PTS-STARTPTS,fps={source_rate}:start_time=0,"
+                       f"tpad=stop_mode=clone:stop=1,split={shots}{pads}")
+    for index, (frame_start, frame_end) in enumerate(zip(boundaries, boundaries[1:])):
+        source = index if len(clips) > 1 else 0
+        info = infos[source]
+        video_input, trim = f"[{source}:V:0]", "null"
+        start, end = 0, info["duration"]
+        if split_target:
+            first, last = source_bounds[index:index + 2]
+            video_input, trim = f"[source{index}]", f"trim=start_frame={first}:end_frame={last}"
+            start, end = float(first / source_rate), float(last / source_rate)
+        audio_input = f"[{source}:a:0]" if sound else ""
+        filters.extend(_edit_shot_filters(index, video_input, audio_input, info, trim, start, end,
+                                          frame_start, frame_end, rate, picture))
+    video_pads = "".join(f"[v{index}]" for index in range(shots))
+    # Rebuild both clocks from frame and sample counts after concatenation.
+    filters.append(f"{video_pads}concat=n={shots}:v=1:a=0,settb=expr={1 / rate},setpts=N[vout]")
+    maps = ["-map", "[vout]"]
+    if sound:
+        audio_pads = "".join(f"[a{index}]" for index in range(shots))
+        filters.append(f"{audio_pads}concat=n={shots}:v=0:a=1,asetpts=N/SR/TB[aout]")
+        maps += ["-map", "[aout]"]
+    args = ["-copyts", "-start_at_zero"]
+    for clip in clips:
+        args += ["-i", clip]
+    out = os.path.join(out_dir, "matched-edit.mp4")
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        graph = os.path.join(work, "edit.ffgraph")
+        with open(graph, "w", encoding="utf-8") as stream:
+            stream.write(";\n".join(filters))
+        staged = os.path.join(work, "matched-edit.mp4")
+        _run(args + ["-xerror", "-abort_on", "empty_output_stream", "-/filter_complex", graph, "-map_chapters", "-1"]
+             + maps + ["-r", str(rate), "-fps_mode", "cfr"]
+             + _video_encode_args() + [staged], even_frame=False)
+        os.replace(staged, out)
+    return {"video": _video_out(out, "mp4")}
 
 
 def video_audio_extract(inp, s, out_dir):
@@ -918,21 +1126,22 @@ def _ratio(aspect):
 
 def video_transform_reframe(inp, s, out_dir, faces=None):
     ratio = _ratio(s.get("aspect", "9:16"))
-    sdr = _sdr(_probe(inp))
+    info = _probe(inp)
+    look = _sdr(info) + _square(info)
     tw = _even(int(s.get("width", 360)))
     th = _even(tw / ratio)
     mode = s.get("mode", "crop")
     out = os.path.join(out_dir, "video.mp4")
     if mode == "pad":
-        vf = f"{sdr}scale={tw}:{th}:force_original_aspect_ratio=decrease:flags=lanczos,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black"
+        vf = f"{look}scale={tw}:{th}:force_original_aspect_ratio=decrease:flags=lanczos,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black"
         _run(["-i", inp, "-vf", vf] + _video_encode_args() + [out])
     elif mode == "blur":
-        _run(["-i", inp, "-filter_complex", f"[0:v]{sdr}{_blur_fill(tw, th)}[v]", "-map", "[v]", "-map", "0:a:0?"]
+        _run(["-i", inp, "-filter_complex", f"[0:v]{look}{_blur_fill(tw, th)}[v]", "-map", "[v]", "-map", "0:a:0?"]
              + _video_encode_args(crf=19) + [out])
     elif mode == "follow":
-        _follow(inp, faces, sdr, tw, th, out, out_dir)
+        _follow(inp, faces, look, tw, th, out, out_dir)
     else:
-        vf = f"{sdr}scale={tw}:{th}:force_original_aspect_ratio=increase:flags=lanczos,crop={tw}:{th},setsar=1"
+        vf = f"{look}scale={tw}:{th}:force_original_aspect_ratio=increase:flags=lanczos,crop={tw}:{th},setsar=1"
         _run(["-i", inp, "-vf", vf] + _video_encode_args(crf=19) + [out])
     return {"video": _video_out(out, "mp4")}
 
@@ -954,7 +1163,7 @@ def _first_picture(inp):
     return float(first.group(1)) if first else 0.0
 
 
-def _follow(inp, faces, sdr, tw, th, out, out_dir):
+def _follow(inp, faces, look, tw, th, out, out_dir):
     """Crop around the faces shot by shot; shots that cannot be framed show the whole picture over blur."""
     try:
         with open(faces or "", encoding="utf-8") as f:
@@ -966,7 +1175,7 @@ def _follow(inp, faces, sdr, tw, th, out, out_dir):
                    "give it the result of video.analyze.track-faces as faces, "
                    "or use video.transform.reframe-smart, which does both") from None
     picture = _probe(inp)
-    width, height = picture["width"], picture["height"]
+    width, height = _shown_width(picture), picture["height"]
     scale = max(tw / width, th / height)
     sw, sh = max(tw, _even(width * scale)), max(th, _even(height * scale))      # the picture, just covering the frame
     sideways = sw - tw >= sh - th
@@ -979,7 +1188,7 @@ def _follow(inp, faces, sdr, tw, th, out, out_dir):
     paths = camera.plan(moves, shots, size, frame, centre=0.5 if sideways else 0.42)
     whole = ["-map", "[v]", "-map", "0:a:0?"] + _video_encode_args(crf=19) + [os.path.abspath(out)]
     if not any(paths):
-        _run(["-i", inp, "-filter_complex", f"[0:v]{sdr}{_blur_fill(tw, th)}[v]"] + whole)
+        _run(["-i", inp, "-filter_complex", f"[0:v]{look}{_blur_fill(tw, th)}[v]"] + whole)
         return
 
     # one line per straight camera move; times are shifted to the clock of a file that does not start at zero
@@ -995,10 +1204,10 @@ def _follow(inp, faces, sdr, tw, th, out, out_dir):
         close = (f"scale={sw}:{sh}:flags=lanczos,format=yuv444p,sendcmd=f=camera.txt,"
                  f"crop@camera={tw}:{th}:0:0:exact=1,format=yuv420p,setsar=1")
         if all(paths):
-            graph = f"[0:v]{sdr}{close}[v]"
+            graph = f"[0:v]{look}{close}[v]"
         else:
             when = "+".join(f"gte(t,{s + zero:.4f})*lt(t,{e + zero:.4f})" for (s, e), p in zip(shots, paths) if p)
-            graph = (f"[0:v]{sdr}split[near][far];[near]{close}[close];[far]{_blur_fill(tw, th)}[wide];"
+            graph = (f"[0:v]{look}split[near][far];[near]{close}[close];[far]{_blur_fill(tw, th)}[wide];"
                      f"[wide][close]overlay=enable='{when}'[v]")
         _run(["-i", os.path.abspath(inp), "-filter_complex", graph] + whole, cwd=stage)
 
@@ -1288,7 +1497,7 @@ def video_timeline_concat(inp, s, out_dir):
             raise FileNotFoundError(f"video not found: {c}")
     streams = [_probe(c) for c in clips]
     info0 = streams[0]
-    w = max(2, (info0["width"] or 320) // 2 * 2)
+    w = max(2, (_shown_width(info0) or 320) // 2 * 2)
     h = max(2, (info0["height"] or 240) // 2 * 2)
     has_audio = any(info["has_audio"] for info in streams)
     sound = _common_sound(streams)[1]
@@ -1298,7 +1507,7 @@ def video_timeline_concat(inp, s, out_dir):
     filters = []
     v_labels = []
     for idx, info in enumerate(streams):
-        filters.append(f"[{idx}:v]{_sdr(info)}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{idx}]")
+        filters.append(f"[{idx}:v]{_sdr(info)}{_square(info)}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{idx}]")
         v_labels.append(f"[v{idx}]")
         if info["has_audio"]:
             filters.append(f"[{idx}:a]{sound}[sound{idx}]")
@@ -1338,7 +1547,7 @@ def video_transition_crossfade(inp, s, out_dir):
         if not info["has_video"]:
             raise Stop("video.no-picture", f"clip {idx} has no picture", "choose a file with a video track")
     first = streams[0]
-    w = max(2, (first["width"] or 320) // 2 * 2)
+    w = max(2, (_shown_width(first) or 320) // 2 * 2)
     h = max(2, (first["height"] or 240) // 2 * 2)
     # a mostly still screen recording averages a few frames a second; its tick rate keeps the next clip smooth
     fps = next((f for f in (first["tick_rate"], first["fps"]) if 1 <= f <= 120), 30)     # browser recordings claim 1000
@@ -1357,7 +1566,7 @@ def video_transition_crossfade(inp, s, out_dir):
         args += ["-i", clip]
         seconds = f"{length / fps:.6f}"
         # xfade needs one size, rate and pixel format, and picture right up to the end of each clip
-        filters.append(f"[{idx}:v:0]{_sdr(info)}"
+        filters.append(f"[{idx}:v:0]{_sdr(info)}{_square(info)}"
                        f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
                        f"fps={fps:g}:start_time=0,format=yuv420p,tpad=stop=-1:stop_mode=clone,"
                        f"trim=end_frame={length}[v{idx}]")
@@ -1702,11 +1911,15 @@ def video_composite_stack(inp, s, out_dir):
         raise FileNotFoundError(f"second video not found: {second}")
     layout = str(s.get("layout", "horizontal")).lower()
     info = _probe(inp)
-    w = max(2, (info["width"] or 320) // 2 * 2)
+    w = max(2, (_shown_width(info) or 320) // 2 * 2)
     h = max(2, (info["height"] or 240) // 2 * 2)
     stack_op = "vstack" if layout == "vertical" else "hstack"
-    fc = (f"[0:v]{_sdr(info)}scale={w}:{h},setsar=1[v0];"
-          f"[1:v]{_sdr(_probe(second))}scale={w}:{h},setsar=1[v1];"
+    other = _probe(second)
+    # Both cells use the first clip's display size. Fit each picture without stretching it.
+    fit = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+    fc = (f"[0:v]{_sdr(info)}{_square(info)}{fit}[v0];"
+          f"[1:v]{_sdr(other)}{_square(other)}{fit}[v1];"
           f"[v0][v1]{stack_op}=inputs=2:shortest=1[v]")
     out = os.path.join(out_dir, "stacked.mp4")
     args = ["-i", inp, "-i", second, "-filter_complex", fc, "-map", "[v]"]
@@ -1959,6 +2172,7 @@ HANDLERS = {
     "audio.restore.denoise": ("audio", audio_restore_denoise),
     "audio.synthesize.tone": ("spec", audio_synthesize_tone),
     "video.analyze.detect-scenes": ("video", video_analyze_detect_scenes),
+    "video.analyze.edit-blueprint": ("video", video_analyze_edit_blueprint),
     "video.analyze.social-ready": ("video", video_analyze_social_ready),
     "video.audio.extract": ("video", video_audio_extract),
     "video.audio.mix-in": ("video", video_audio_mix_in),
@@ -1984,6 +2198,7 @@ HANDLERS = {
     "video.subtitle.add-track": ("video", video_subtitle_add_track),
     "video.subtitle.burn-in": ("video", video_subtitle_burn_in),
     "video.subtitle.convert": ("subtitle", video_subtitle_convert),
+    "video.timeline.apply-edit-blueprint": ("video", video_timeline_apply_edit_blueprint),
     "video.timeline.change-speed": ("video", video_timeline_change_speed),
     "video.timeline.concat": ("video", video_timeline_concat),
     "video.timeline.cut-out": ("video", video_timeline_cut_out),

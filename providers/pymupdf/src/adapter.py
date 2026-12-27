@@ -645,7 +645,8 @@ def _answers(path):
     """Accept named answers or an edited export. An omitted answer leaves the field alone."""
     try:
         with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f, object_pairs_hook=_unique_answers)
+            # Keep the supplied digits for form text, including trailing zeros and exponents.
+            data = json.load(f, object_pairs_hook=_unique_answers, parse_float=str)
     except json.JSONDecodeError as exc:
         raise ValueError(f"the data file is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
